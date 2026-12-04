@@ -103,7 +103,41 @@ public static class VersionValidator
         return resource;
     }
 
-    public static IEnumerable<string> GetProjects() => Directory.GetFiles(".", "*.csproj", SearchOption.AllDirectories);
+    // The project scan only feeds a warning, so it must stay cheap even when nd-codegen is started
+    // from a large folder (e.g. a whole Docker data volume): build output, dependency caches,
+    // hidden folders and symlinks (which can form loops) are skipped, and the depth is bounded.
+    private const int MaxProjectSearchDepth = 5;
+    private static readonly string[] SkippedProjectSearchFolders = ["bin", "obj", "node_modules"];
+
+    private static readonly EnumerationOptions ProjectSearchOptions = new()
+    {
+        RecurseSubdirectories = false,
+        IgnoreInaccessible = true,
+        AttributesToSkip = FileAttributes.Hidden | FileAttributes.System | FileAttributes.ReparsePoint,
+    };
+
+    public static IEnumerable<string> GetProjects() => GetProjects(".");
+
+    internal static IEnumerable<string> GetProjects(string root, int maxDepth = MaxProjectSearchDepth)
+    {
+        var pending = new Queue<(string Path, int Depth)>();
+        pending.Enqueue((root, 0));
+
+        while (pending.TryDequeue(out var folder))
+        {
+            foreach (var project in Directory.EnumerateFiles(folder.Path, "*.csproj", ProjectSearchOptions))
+                yield return project;
+
+            if (folder.Depth == maxDepth)
+                continue;
+
+            foreach (var subFolder in Directory.EnumerateDirectories(folder.Path, "*", ProjectSearchOptions))
+            {
+                if (!SkippedProjectSearchFolders.Contains(Path.GetFileName(subFolder), StringComparer.OrdinalIgnoreCase))
+                    pending.Enqueue((subFolder, folder.Depth + 1));
+            }
+        }
+    }
 
     /// <summary>
     /// Trims the pre-release information from a version string
