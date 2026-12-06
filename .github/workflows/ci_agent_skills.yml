@@ -1,0 +1,32 @@
+#### Verifies that the Claude Code skills mirror the Codex skills
+name: 🤖 Agent skills check
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - ".codex/skills/**"
+      - ".claude/skills/**"
+      - ".github/scripts/sync_agent_skills.py"
+      - ".github/workflows/ci_agent_skills.yml"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - ".codex/skills/**"
+      - ".claude/skills/**"
+      - ".github/scripts/sync_agent_skills.py"
+      - ".github/workflows/ci_agent_skills.yml"
+permissions:
+  contents: read
+jobs:
+  check:
+    name: 🔍 Skills in sync
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 📤 Checkout the repository
+        uses: actions/checkout@v6
+
+      - name: 🔍 Compare .claude/skills with .codex/skills
+        run: python3 .github/scripts/sync_agent_skills.py --check
