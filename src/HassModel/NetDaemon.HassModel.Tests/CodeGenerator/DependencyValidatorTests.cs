@@ -62,4 +62,57 @@ public class DependencyValidatorTests
         act.Should().Throw<InvalidOperationException>()
             .WithMessage("NuGet package metadata resource is unavailable.");
     }
+
+    [Fact]
+    public void GetProjectsShouldFindNestedProjectsButSkipBuildOutputAndHiddenFolders()
+    {
+        using var root = new TempFolder();
+        var app = root.AddProject("apps/MyApp/MyApp.csproj");
+        var lib = root.AddProject("Lib.csproj");
+        root.AddProject("apps/MyApp/bin/Debug/Copied.csproj");
+        root.AddProject("apps/MyApp/obj/Generated.csproj");
+        root.AddProject("node_modules/package/Package.csproj");
+        root.AddProject(".git/modules/Sub.csproj");
+
+        VersionValidator.GetProjects(root.Path).Should().BeEquivalentTo([app, lib]);
+    }
+
+    [Fact]
+    public void GetProjectsShouldStopAtMaxDepth()
+    {
+        using var root = new TempFolder();
+        var atLimit = root.AddProject("1/2/AtLimit.csproj");
+        root.AddProject("1/2/3/TooDeep.csproj");
+
+        VersionValidator.GetProjects(root.Path, maxDepth: 2).Should().BeEquivalentTo([atLimit]);
+    }
+
+    [Fact]
+    public void GetProjectsShouldNotFollowSymlinkedFolders()
+    {
+        // Creating symlinks needs extra privileges on Windows; CI runs on Linux.
+        if (OperatingSystem.IsWindows())
+            return;
+
+        using var root = new TempFolder();
+        var app = root.AddProject("apps/App.csproj");
+        Directory.CreateSymbolicLink(System.IO.Path.Combine(root.Path, "apps", "loop"), root.Path);
+
+        VersionValidator.GetProjects(root.Path).Should().BeEquivalentTo([app]);
+    }
+
+    private sealed class TempFolder : IDisposable
+    {
+        public string Path { get; } = Directory.CreateTempSubdirectory("nd-codegen-test-").FullName;
+
+        public string AddProject(string relativePath)
+        {
+            var file = System.IO.Path.Combine(Path, relativePath);
+            Directory.CreateDirectory(System.IO.Path.GetDirectoryName(file)!);
+            File.WriteAllText(file, "<Project />");
+            return file;
+        }
+
+        public void Dispose() => Directory.Delete(Path, recursive: true);
+    }
 }
