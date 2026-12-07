@@ -40,13 +40,18 @@ public static class ServiceCollectionExtensions
     private static IServiceCollection RegisterDynamicFunctions(this IServiceCollection services, Assembly assembly)
     {
         var methods = assembly.GetTypes().SelectMany(t => t.GetMethods(BindingFlags.Static | BindingFlags.Public))
-                          .Where(m => m.GetCustomAttribute<ServiceCollectionExtensionAttribute>() != null).ToArray() ??
-                      [];
+            .Where(m => m.GetCustomAttribute<ServiceCollectionExtensionAttribute>() != null).ToArray();
 
-        if (methods.Any(
-                m => m.GetParameters().Length != 1 && m.GetParameters()[0].GetType() != typeof(IServiceProvider)))
+        var invalidMethods = methods
+            .Where(m => m.GetParameters() is not [{ ParameterType: var parameterType }] ||
+                        parameterType != typeof(IServiceCollection))
+            .Select(m => $"{m.DeclaringType?.FullName}.{m.Name}")
+            .ToArray();
+
+        if (invalidMethods.Length > 0)
             throw new InvalidOperationException(
-                "Methods with [ServiceCollectionExtension] Attribute should have exactly one parameter of type IServiceCollection");
+                "Methods with [ServiceCollectionExtension] Attribute should have exactly one parameter of type IServiceCollection: " +
+                string.Join(", ", invalidMethods));
 
         foreach (var methodInfo in methods) methodInfo.Invoke(null, [services]);
 

@@ -19,7 +19,7 @@ public static class HostBuilderExtensions
     ///  - Call 'ConfigureNetDaemonServices' in the service collection
     ///
     /// You can call these methods separately if you want to do something else in between, or if you're calling any of these methods already.
-    /// Change `UseNetDaemonAppSettings` to `.RegisterAppSettingsJsonToHost().RegisterYamlSettings()` and call `ConfigureNetDaemonServices(context.Configuration)` in ConfigureServices.
+    /// Change `UseNetDaemonAppSettings` to `.RegisterAppSettingsJsonToHost().RegisterYamlSettings()` and call `services.ConfigureNetDaemonServices()` in ConfigureServices.
     /// </remarks>
     public static IHostBuilder UseNetDaemonAppSettings(this IHostBuilder hostBuilder)
     {
@@ -32,14 +32,18 @@ public static class HostBuilderExtensions
     }
 
     /// <summary>
-    /// Adds the yaml appsettings to the configuration
+    /// Adds the yaml appsettings to the configuration and calls 'ConfigureNetDaemonServices' in the service collection
     /// </summary>
     /// <param name="hostBuilder"></param>
     /// <typeparam name="T"></typeparam>
     /// <returns></returns>
+    /// <remarks>
+    /// Call this before `AddAppsFromSource()`, which reads the application folder from the NetDaemon section while it registers its services.
+    /// </remarks>
     public static T UseNetDaemonAppSettings<T>(this T hostBuilder) where T : IHostApplicationBuilder
     {
         hostBuilder.Configuration.AddYamlAppConfigs(hostBuilder.Configuration);
+        hostBuilder.Services.ConfigureNetDaemonServices();
 
         return hostBuilder;
     }
