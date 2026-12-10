@@ -28,4 +28,4 @@ An ADR is a short, version-controlled markdown document that captures a single a
 
 | ADR | Title | Status | Date |
 | --- | --- | --- | --- |
-| [0001](0001-actionable-notifications.md) | Strongly-Typed Actionable Notifications | Proposed | 2026-12-09 |
+| [0001](0001-actionable-notifications.md) | Strongly-Typed Actionable Notifications | Implemented | 2026-12-09 |
