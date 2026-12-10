@@ -1,0 +1,456 @@
+using System.Reactive.Subjects;
+using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Time.Testing;
+using NetDaemon.Client;
+using NetDaemon.Client.HomeAssistant.Model;
+using NetDaemon.HassModel.Entities;
+using NetDaemon.HassModel.Internal;
+using NetDaemon.HassModel.Notifications;
+using NetDaemon.HassModel.Notifications.Internal;
+
+namespace NetDaemon.HassModel.Tests.Notifications;
+
+public class NotificationServiceTests
+{
+    private enum GarageAction
+    {
+        Close,
+        Snooze,
+        Ignore
+    }
+
+    private enum AlarmAction
+    {
+        Disarm,
+        KeepArmed
+    }
+
+    private sealed record TestNotifyEntity(IHaContext HaContext, string EntityId)
+        : Entity(HaContext, EntityId), INotifyEntityCore;
+
+    private sealed record DispatchedCall(string Domain, string Service, ServiceTarget? Target, Dictionary<string, object?>? Data);
+
+    private static (Mock<IHaContext> HaMock, Subject<Event> Events, List<DispatchedCall> Calls) CreateFakeHaContext()
+    {
+        var events = new Subject<Event>();
+        var calls = new List<DispatchedCall>();
+        var haMock = new Mock<IHaContext>();
+
+        haMock.SetupGet(h => h.Events).Returns(events);
+        haMock.Setup(h => h.CallService(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<ServiceTarget?>(), It.IsAny<object?>()))
+            .Callback<string, string, ServiceTarget?, object?>((domain, service, target, data) =>
+                calls.Add(new DispatchedCall(domain, service, target, data as Dictionary<string, object?>)));
+
+        return (haMock, events, calls);
+    }
+
+    private static Event CreateHaEvent(string eventType, object data)
+    {
+        var json = JsonSerializer.SerializeToElement(data);
+        return new Event
+        {
+            EventType = eventType,
+            DataElement = json
+        };
+    }
+
+    private static (string Tag, string FirstActionId) ExtractTagAndAction(DispatchedCall call, int actionIndex = 0)
+    {
+        var nestedData = call.Data!["data"].Should().BeOfType<Dictionary<string, object?>>().Subject;
+        var tag = nestedData["tag"].Should().BeOfType<string>().Subject;
+        var actions = nestedData["actions"].Should().BeOfType<List<Dictionary<string, object?>>>().Subject;
+        var actionId = actions[actionIndex]["action"].Should().BeOfType<string>().Subject;
+        return (tag, actionId);
+    }
+
+    [Fact]
+    public async Task AskAsync_ReturnsSelectedAction_AndHandlesUriImplicitConversion()
+    {
+        var (haMock, events, calls) = CreateFakeHaContext();
+        using var service = new NotificationService(haMock.Object);
+        var target = service.Target("mobile_app_tomas_iphone", "Tomas iPhone");
+
+        var askTask = service.AskAsync(
+            target,
+            message: "Garage door is open",
+            actions:
+            [
+                NotificationAction.Button(GarageAction.Close, "Close now", destructive: true),
+                NotificationAction.Button(GarageAction.Ignore, "Leave open"),
+                NotificationAction.OpenUri("View camera", "/lovelace/cameras")
+            ],
+            title: "Garage alert");
+
+        calls.Should().ContainSingle();
+        calls[0].Domain.Should().Be("notify");
+        calls[0].Service.Should().Be("mobile_app_tomas_iphone");
+
+        var (tag, closeWireId) = ExtractTagAndAction(calls[0], actionIndex: 0);
+
+        events.OnNext(CreateHaEvent("mobile_app_notification_action", new
+        {
+            action = closeWireId,
+            tag
+        }));
+
+        var response = await askTask;
+
+        response.Outcome.Should().Be(NotificationOutcome.ActionSelected);
+        response.Action.Should().Be(GarageAction.Close);
+        response.Tag.Should().Be(tag);
+        response.RespondedTarget.Should().Be(target);
+    }
+
+    [Fact]
+    public async Task AskAsync_TextInputReply_CorrelatesByTagAndReturnsReplyText()
+    {
+        var (haMock, events, calls) = CreateFakeHaContext();
+        using var service = new NotificationService(haMock.Object);
+        var target = service.Target("mobile_app_tomas_iphone");
+
+        var askTask = service.AskAsync(
+            target,
+            message: "Enter PIN",
+            actions:
+            [
+                NotificationAction.TextInput(AlarmAction.Disarm, "Disarm", placeholder: "4-digit PIN"),
+                NotificationAction.Button(AlarmAction.KeepArmed, "Keep armed")
+            ],
+            options: new NotificationOptions { Tag = "alarm_prompt" });
+
+        var (tag, replyWireId) = ExtractTagAndAction(calls[0], actionIndex: 0);
+        tag.Should().Be("alarm_prompt");
+        replyWireId.Should().Be("REPLY");
+
+        events.OnNext(CreateHaEvent("mobile_app_notification_action", new
+        {
+            action = "REPLY",
+            tag = "alarm_prompt",
+            reply_text = "1234"
+        }));
+
+        var response = await askTask;
+
+        response.Outcome.Should().Be(NotificationOutcome.ActionSelected);
+        response.Action.Should().Be(AlarmAction.Disarm);
+        response.ReplyText.Should().Be("1234");
+    }
+
+    [Fact]
+    public async Task AskAsync_ActionEventWithoutTag_FallsBackToUniqueWireActionId()
+    {
+        var (haMock, events, calls) = CreateFakeHaContext();
+        using var service = new NotificationService(haMock.Object);
+        var target = service.Target("mobile_app_tomas_iphone");
+
+        var askTask = service.AskAsync(
+            target,
+            message: "Close garage?",
+            actions: [NotificationAction.Button(GarageAction.Close, "Close")]);
+
+        var (_, wireActionId) = ExtractTagAndAction(calls[0]);
+
+        events.OnNext(CreateHaEvent("mobile_app_notification_action", new
+        {
+            action = wireActionId
+        }));
+
+        var response = await askTask;
+        response.Outcome.Should().Be(NotificationOutcome.ActionSelected);
+        response.Action.Should().Be(GarageAction.Close);
+    }
+
+    [Fact]
+    public async Task AskAsync_ClearedEvent_ReturnsClearedOutcome()
+    {
+        var (haMock, events, calls) = CreateFakeHaContext();
+        using var service = new NotificationService(haMock.Object);
+        var target = service.Target("mobile_app_tomas_iphone");
+
+        var askTask = service.AskAsync(
+            target,
+            message: "Close garage?",
+            actions: [NotificationAction.Button(GarageAction.Close, "Close")],
+            options: new NotificationOptions { Tag = "garage_clear_test" });
+
+        events.OnNext(CreateHaEvent("mobile_app_notification_cleared", new
+        {
+            tag = "garage_clear_test"
+        }));
+
+        var response = await askTask;
+        response.Outcome.Should().Be(NotificationOutcome.Cleared);
+        response.Tag.Should().Be("garage_clear_test");
+    }
+
+    [Fact]
+    public async Task AskAsync_TimeoutWithFakeTimeProvider_ReturnsTimedOutAndClearsTargets()
+    {
+        var (haMock, _, calls) = CreateFakeHaContext();
+        var fakeTime = new FakeTimeProvider();
+        using var service = new NotificationService(haMock.Object, timeProvider: fakeTime);
+        var target = service.Target("mobile_app_tomas_iphone");
+
+        var askTask = service.AskAsync(
+            target,
+            message: "Close garage?",
+            actions: [NotificationAction.Button(GarageAction.Close, "Close")],
+            options: new NotificationOptions { Tag = "garage_timeout", AutoClearOnComplete = true },
+            timeout: TimeSpan.FromMinutes(5));
+
+        askTask.IsCompleted.Should().BeFalse();
+
+        fakeTime.Advance(TimeSpan.FromMinutes(5));
+
+        var response = await askTask;
+        response.Outcome.Should().Be(NotificationOutcome.TimedOut);
+        response.Tag.Should().Be("garage_timeout");
+
+        calls.Should().HaveCount(2);
+        calls[1].Service.Should().Be("mobile_app_tomas_iphone");
+        calls[1].Data!["message"].Should().Be("clear_notification");
+        var clearData = calls[1].Data!["data"].Should().BeOfType<Dictionary<string, object?>>().Subject;
+        clearData["tag"].Should().Be("garage_timeout");
+    }
+
+    [Fact]
+    public async Task AskAsync_MultiTargetMixedEntityAndLegacyService_ClearsOtherDeviceOnFirstResponse()
+    {
+        var (haMock, events, calls) = CreateFakeHaContext();
+
+        var notifyEntity = new TestNotifyEntity(haMock.Object, "notify.tomas_phone");
+        var legacyTarget = new NotificationTarget(haMock.Object, "mobile_app_anna_pixel", "Anna Pixel");
+
+        var navigatorMock = new Mock<IHaRegistryNavigator>();
+        navigatorMock.Setup(n => n.GetEntitiesForDevice(It.IsAny<Device>()))
+            .Returns([notifyEntity]);
+
+        var registryMock = new Mock<IHaRegistry>();
+        var tomasDevice = new Device(navigatorMock.Object)
+        {
+            Id = "device_tomas",
+            Name = "Tomas Phone"
+        };
+        registryMock.Setup(r => r.GetDevice("device_tomas")).Returns(tomasDevice);
+
+        using var service = new NotificationService(haMock.Object, haRegistry: registryMock.Object);
+
+        var askTask = service.AskAsync(
+            [notifyEntity, legacyTarget],
+            message: "Garage open",
+            actions: [NotificationAction.Button(GarageAction.Close, "Close")],
+            options: new NotificationOptions { Tag = "shared_garage", AutoClearOnComplete = true });
+
+        // First call: notify.send_message targeting notify.tomas_phone
+        // Second call: notify.mobile_app_anna_pixel
+        calls.Should().HaveCount(2);
+        calls[0].Domain.Should().Be("notify");
+        calls[0].Service.Should().Be("send_message");
+        calls[0].Target!.EntityIds.Should().ContainSingle().Which.Should().Be("notify.tomas_phone");
+        calls[1].Domain.Should().Be("notify");
+        calls[1].Service.Should().Be("mobile_app_anna_pixel");
+
+        var (tag, closeWireId) = ExtractTagAndAction(calls[0]);
+
+        events.OnNext(CreateHaEvent("mobile_app_notification_action", new
+        {
+            action = closeWireId,
+            tag,
+            device_id = "device_tomas"
+        }));
+
+        var response = await askTask;
+
+        response.Outcome.Should().Be(NotificationOutcome.ActionSelected);
+        response.Action.Should().Be(GarageAction.Close);
+        response.RespondedTarget.Should().BeSameAs(notifyEntity);
+
+        // Only Anna's phone should be cleared since Tomas already tapped the non-sticky notification
+        calls.Should().HaveCount(3);
+        calls[2].Service.Should().Be("mobile_app_anna_pixel");
+        calls[2].Data!["message"].Should().Be("clear_notification");
+    }
+
+    [Fact]
+    public async Task AskAsync_SameTagSupersedesPreviousPendingNotification()
+    {
+        var (haMock, events, calls) = CreateFakeHaContext();
+        using var service = new NotificationService(haMock.Object);
+        var target = service.Target("mobile_app_tomas_iphone");
+
+        var firstAsk = service.AskAsync(
+            target,
+            message: "First prompt",
+            actions: [NotificationAction.Button(GarageAction.Close, "Close")],
+            options: new NotificationOptions { Tag = "reused_tag", AutoClearOnComplete = false });
+
+        var secondAsk = service.AskAsync(
+            target,
+            message: "Updated prompt",
+            actions: [NotificationAction.Button(GarageAction.Snooze, "Snooze")],
+            options: new NotificationOptions { Tag = "reused_tag", AutoClearOnComplete = false });
+
+        var firstResponse = await firstAsk;
+        firstResponse.Outcome.Should().Be(NotificationOutcome.Cancelled);
+
+        var (tag, snoozeWireId) = ExtractTagAndAction(calls[1]);
+        events.OnNext(CreateHaEvent("mobile_app_notification_action", new
+        {
+            action = snoozeWireId,
+            tag
+        }));
+
+        var secondResponse = await secondAsk;
+        secondResponse.Outcome.Should().Be(NotificationOutcome.ActionSelected);
+        secondResponse.Action.Should().Be(GarageAction.Snooze);
+    }
+
+    [Fact]
+    public async Task AskConfirmationAsync_ReturnsTrueFalseAndNullAppropriately()
+    {
+        var (haMock, events, calls) = CreateFakeHaContext();
+        var fakeTime = new FakeTimeProvider();
+        using var service = new NotificationService(haMock.Object, timeProvider: fakeTime);
+        var target = service.Target("mobile_app_tomas_iphone");
+
+        // Confirm -> true
+        var confirmTask = service.AskConfirmationAsync(target, "Arm alarm?", "Security");
+        var (tag1, yesId) = ExtractTagAndAction(calls[0], actionIndex: 0);
+        events.OnNext(CreateHaEvent("mobile_app_notification_action", new { action = yesId, tag = tag1 }));
+        (await confirmTask).Should().BeTrue();
+
+        // Cancel -> false
+        var cancelTask = service.AskConfirmationAsync(target, "Arm alarm?", "Security");
+        var (tag2, noId) = ExtractTagAndAction(calls[1], actionIndex: 1);
+        events.OnNext(CreateHaEvent("mobile_app_notification_action", new { action = noId, tag = tag2 }));
+        (await cancelTask).Should().BeFalse();
+
+        // Timeout -> null
+        var timeoutTask = service.AskConfirmationAsync(target, "Arm alarm?", timeout: TimeSpan.FromSeconds(30));
+        fakeTime.Advance(TimeSpan.FromSeconds(30));
+        (await timeoutTask).Should().BeNull();
+    }
+
+    [Fact]
+    public void SendActionable_SupportsMultipleResponsesUpdateAndClear()
+    {
+        var (haMock, events, calls) = CreateFakeHaContext();
+        using var service = new NotificationService(haMock.Object);
+        var target = service.Target("mobile_app_tomas_iphone");
+
+        using var handle = service.SendActionable(
+            target,
+            message: "Washing machine finished",
+            actions:
+            [
+                NotificationAction.Button(GarageAction.Snooze, "Snooze"),
+                NotificationAction.Button(GarageAction.Close, "Done")
+            ],
+            options: new NotificationOptions { Tag = "washer", Sticky = true });
+
+        var received = new List<NotificationResponse<GarageAction>>();
+        var completed = false;
+        handle.Responses.Subscribe(r => received.Add(r), () => completed = true);
+
+        var (tag, snoozeId) = ExtractTagAndAction(calls[0], actionIndex: 0);
+        var (_, doneId) = ExtractTagAndAction(calls[0], actionIndex: 1);
+
+        events.OnNext(CreateHaEvent("mobile_app_notification_action", new { action = snoozeId, tag }));
+        handle.Update("Still waiting to unload", "Washing machine");
+        events.OnNext(CreateHaEvent("mobile_app_notification_action", new { action = doneId, tag }));
+        handle.Clear();
+
+        received.Should().HaveCount(2);
+        received[0].Action.Should().Be(GarageAction.Snooze);
+        received[1].Action.Should().Be(GarageAction.Close);
+        completed.Should().BeTrue();
+
+        calls[1].Data!["message"].Should().Be("Still waiting to unload");
+        calls[2].Data!["message"].Should().Be("clear_notification");
+    }
+
+    [Fact]
+    public async Task NotifyEntityExtensionMethods_WorkWithMockIHaContextWithoutExtraInjection()
+    {
+        var (haMock, events, calls) = CreateFakeHaContext();
+        var notifyEntity = new TestNotifyEntity(haMock.Object, "notify.tomas_phone");
+
+        // Simple Send omits `data`
+        notifyEntity.Send("Someone is at the door", "Doorbell");
+        calls.Should().ContainSingle();
+        calls[0].Service.Should().Be("send_message");
+        calls[0].Target!.EntityIds.Should().ContainSingle().Which.Should().Be("notify.tomas_phone");
+        calls[0].Data.Should().NotContainKey("data");
+
+        // Actionable AskAsync works via ConditionalWeakTable fallback on Mock<IHaContext>
+        var askTask = notifyEntity.AskAsync(
+            message: "Unlock front door?",
+            actions: [NotificationAction.Button(GarageAction.Close, "Unlock")]);
+
+        var (tag, actionId) = ExtractTagAndAction(calls[1]);
+        events.OnNext(CreateHaEvent("mobile_app_notification_action", new { action = actionId, tag }));
+
+        var response = await askTask;
+        response.Outcome.Should().Be(NotificationOutcome.ActionSelected);
+        response.Action.Should().Be(GarageAction.Close);
+    }
+
+    [Fact]
+    public async Task Dispose_CancelsPendingWaiters_AndHonorsClearOnAppStop()
+    {
+        var (haMock, _, calls) = CreateFakeHaContext();
+        var service = new NotificationService(haMock.Object);
+        var target = service.Target("mobile_app_tomas_iphone");
+
+        var defaultTask = service.AskAsync(
+            target,
+            message: "Keep on stop",
+            actions: [NotificationAction.Button(GarageAction.Close, "Close")],
+            options: new NotificationOptions { Tag = "keep_me" });
+
+        var clearOnStopTask = service.AskAsync(
+            target,
+            message: "Clear on stop",
+            actions: [NotificationAction.Button(GarageAction.Close, "Close")],
+            options: new NotificationOptions { Tag = "clear_me", ClearOnAppStop = true });
+
+        await service.DisposeAsync();
+
+        (await defaultTask).Outcome.Should().Be(NotificationOutcome.Cancelled);
+        (await clearOnStopTask).Outcome.Should().Be(NotificationOutcome.Cancelled);
+
+        // Only the notification with ClearOnAppStop = true should be cleared
+        var clearCalls = calls.Where(c => Equals(c.Data?["message"], "clear_notification")).ToList();
+        clearCalls.Should().ContainSingle();
+        var clearData = clearCalls[0].Data!["data"].Should().BeOfType<Dictionary<string, object?>>().Subject;
+        clearData["tag"].Should().Be("clear_me");
+    }
+
+    [Fact]
+    public async Task AppScopedHaContextProvider_LazilyProvidesAndDisposesNotificationService()
+    {
+        var haEvents = new Subject<HassEvent>();
+        var runnerMock = new Mock<IHomeAssistantRunner>();
+        var connectionMock = new Mock<IHomeAssistantConnection>();
+        runnerMock.SetupGet(r => r.CurrentConnection).Returns(connectionMock.Object);
+        runnerMock.SetupGet(r => r.OnConnect).Returns(new Subject<IHomeAssistantConnection>());
+        runnerMock.SetupGet(r => r.OnDisconnect).Returns(new Subject<DisconnectReason>());
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton(runnerMock.Object);
+        services.AddSingleton(Mock.Of<IHomeAssistantApiManager>());
+        services.AddScopedHaContext();
+
+        await using var provider = services.BuildServiceProvider();
+        await using var scope = provider.CreateAsyncScope();
+
+        var haContext = scope.ServiceProvider.GetRequiredService<IHaContext>();
+        var notificationService = scope.ServiceProvider.GetRequiredService<INotificationService>();
+
+        notificationService.Should().BeSameAs(NotificationServiceResolver.Resolve(haContext));
+        haEvents.HasObservers.Should().BeFalse();
+    }
+}

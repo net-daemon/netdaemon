@@ -8,6 +8,17 @@ http:
 tts:
   - platform: google_translate
 
+# Simulated mobile app notification targets for actionable notification integration tests
+notify:
+  - name: mobile_app_test_phone_1
+    platform: group
+    services:
+      - service: persistent_notification
+  - name: mobile_app_test_phone_2
+    platform: group
+    services:
+      - service: persistent_notification
+
 switch:
 
 input_select:

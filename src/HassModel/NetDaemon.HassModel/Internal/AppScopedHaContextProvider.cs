@@ -1,4 +1,6 @@
 ﻿using NetDaemon.Client.HomeAssistant.Extensions;
+using NetDaemon.HassModel.Notifications;
+using NetDaemon.HassModel.Notifications.Internal;
 
 namespace NetDaemon.HassModel.Internal;
 
@@ -7,7 +9,7 @@ namespace NetDaemon.HassModel.Internal;
 ///     (We could eg. also have an implementation that does not deal with scopes or caching etc to be used in Console apps)
 /// </summary>
 [SuppressMessage("", "CA1812", Justification = "Is Loaded via DependencyInjection")]
-internal class AppScopedHaContextProvider : IHaContext, IAsyncDisposable
+internal class AppScopedHaContextProvider : IHaContext, INotificationServiceProvider, IAsyncDisposable
 {
     private volatile bool _isDisposed;
     private volatile bool _isDisposing;
@@ -18,6 +20,7 @@ internal class AppScopedHaContextProvider : IHaContext, IAsyncDisposable
     private readonly QueuedObservable<HassEvent> _queuedObservable;
     private readonly IBackgroundTaskTracker _backgroundTaskTracker;
     private readonly IEntityFactory _entityFactory;
+    private readonly Lazy<NotificationService> _notificationService;
 
     private readonly CancellationTokenSource _tokenSource = new();
 
@@ -43,10 +46,21 @@ internal class AppScopedHaContextProvider : IHaContext, IAsyncDisposable
         // The HaRegistry needs a reference to this AppScopedHaContextProvider And we need the reference
         // to the AppScopedHaContextProvider here. Therefore we create it manually providing this
         Registry = ActivatorUtilities.CreateInstance<HaRegistry>(serviceProvider, this);
+
+        _notificationService = new Lazy<NotificationService>(() => new NotificationService(
+            this,
+            Registry,
+            serviceProvider.GetService<TimeProvider>(),
+            serviceProvider.GetService<ILogger<NotificationService>>()));
     }
 
     // By making the HaRegistry instance internal it can also be registered as scoped in the DI container and injected into applications
     internal HaRegistry Registry { get; }
+
+    // Lazily instantiated so apps that do not use notifications incur zero overhead
+    internal NotificationService NotificationService => _notificationService.Value;
+
+    INotificationService INotificationServiceProvider.NotificationService => NotificationService;
 
     public EntityState? GetState(string entityId)
     {
@@ -108,6 +122,12 @@ internal class AppScopedHaContextProvider : IHaContext, IAsyncDisposable
     {
         if (_isDisposing) return;
         _isDisposing = true;
+
+        // Dispose NotificationService while IHaContext can still dispatch optional ClearOnAppStop calls
+        if (_notificationService.IsValueCreated)
+        {
+            await _notificationService.Value.DisposeAsync().ConfigureAwait(false);
+        }
 
         // The order here is important, we want to allow apps to process their pending events and wait for background tasks to complete
         // before actually shutting down

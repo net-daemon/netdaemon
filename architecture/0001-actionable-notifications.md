@@ -1,6 +1,6 @@
 # ADR-0001: Strongly-Typed Actionable Notifications
 
-- **Status:** Proposed
+- **Status:** Implemented
 - **Date:** 2026-12-09 (Updated 2026-12-10)
 - **Authors:** NetDaemon Architecture Proposal
 - **Target Version:** NetDaemon V7+ (.NET 11 / C# 14)
@@ -400,14 +400,16 @@ public static class NotificationTargetExtensions
 {
     // Single target
     public static void Send(this INotificationTarget target, string message, string? title = null, NotificationOptions? options = null);
-    public static Task<NotificationResponse<TAction>> AskAsync<TAction>(this INotificationTarget target, string message, IReadOnlyList<NotificationActionItem> actions, string? title = null, NotificationOptions? options = null, TimeSpan? timeout = null, CancellationToken cancellationToken = default);
-    public static INotificationHandle<TAction> SendActionable<TAction>(this INotificationTarget target, string message, IReadOnlyList<NotificationActionItem> actions, string? title = null, NotificationOptions? options = null);
+    public static Task<NotificationResponse<TAction>> AskAsync<TAction>(this INotificationTarget target, string message, IReadOnlyList<NotificationActionItem<TAction>> actions, string? title = null, NotificationOptions? options = null, TimeSpan? timeout = null, CancellationToken cancellationToken = default);
+    public static Task<bool?> AskConfirmationAsync(this INotificationTarget target, string message, string? title = null, string confirmTitle = "Yes", string cancelTitle = "No", NotificationOptions? options = null, TimeSpan? timeout = null, CancellationToken cancellationToken = default);
+    public static INotificationHandle<TAction> SendActionable<TAction>(this INotificationTarget target, string message, IReadOnlyList<NotificationActionItem<TAction>> actions, string? title = null, NotificationOptions? options = null);
     public static void Clear(this INotificationTarget target, string tag);
 
     // Multiple targets
     public static void Send(this IEnumerable<INotificationTarget> targets, string message, string? title = null, NotificationOptions? options = null);
-    public static Task<NotificationResponse<TAction>> AskAsync<TAction>(this IEnumerable<INotificationTarget> targets, string message, IReadOnlyList<NotificationActionItem> actions, string? title = null, NotificationOptions? options = null, TimeSpan? timeout = null, CancellationToken cancellationToken = default);
-    public static INotificationHandle<TAction> SendActionable<TAction>(this IEnumerable<INotificationTarget> targets, string message, IReadOnlyList<NotificationActionItem> actions, string? title = null, NotificationOptions? options = null);
+    public static Task<NotificationResponse<TAction>> AskAsync<TAction>(this IEnumerable<INotificationTarget> targets, string message, IReadOnlyList<NotificationActionItem<TAction>> actions, string? title = null, NotificationOptions? options = null, TimeSpan? timeout = null, CancellationToken cancellationToken = default);
+    public static Task<bool?> AskConfirmationAsync(this IEnumerable<INotificationTarget> targets, string message, string? title = null, string confirmTitle = "Yes", string cancelTitle = "No", NotificationOptions? options = null, TimeSpan? timeout = null, CancellationToken cancellationToken = default);
+    public static INotificationHandle<TAction> SendActionable<TAction>(this IEnumerable<INotificationTarget> targets, string message, IReadOnlyList<NotificationActionItem<TAction>> actions, string? title = null, NotificationOptions? options = null);
     public static void Clear(this IEnumerable<INotificationTarget> targets, string tag);
 }
 ```
@@ -440,7 +442,7 @@ public interface INotificationService
     Task<NotificationResponse<TAction>> AskAsync<TAction>(
         INotificationTarget target,
         string message,
-        IReadOnlyList<NotificationActionItem> actions,
+        IReadOnlyList<NotificationActionItem<TAction>> actions,
         string? title = null,
         NotificationOptions? options = null,
         TimeSpan? timeout = null,
@@ -449,8 +451,28 @@ public interface INotificationService
     Task<NotificationResponse<TAction>> AskAsync<TAction>(
         IEnumerable<INotificationTarget> targets,
         string message,
-        IReadOnlyList<NotificationActionItem> actions,
+        IReadOnlyList<NotificationActionItem<TAction>> actions,
         string? title = null,
+        NotificationOptions? options = null,
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default);
+
+    Task<bool?> AskConfirmationAsync(
+        INotificationTarget target,
+        string message,
+        string? title = null,
+        string confirmTitle = "Yes",
+        string cancelTitle = "No",
+        NotificationOptions? options = null,
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default);
+
+    Task<bool?> AskConfirmationAsync(
+        IEnumerable<INotificationTarget> targets,
+        string message,
+        string? title = null,
+        string confirmTitle = "Yes",
+        string cancelTitle = "No",
         NotificationOptions? options = null,
         TimeSpan? timeout = null,
         CancellationToken cancellationToken = default);
@@ -458,14 +480,14 @@ public interface INotificationService
     INotificationHandle<TAction> SendActionable<TAction>(
         INotificationTarget target,
         string message,
-        IReadOnlyList<NotificationActionItem> actions,
+        IReadOnlyList<NotificationActionItem<TAction>> actions,
         string? title = null,
         NotificationOptions? options = null);
 
     INotificationHandle<TAction> SendActionable<TAction>(
         IEnumerable<INotificationTarget> targets,
         string message,
-        IReadOnlyList<NotificationActionItem> actions,
+        IReadOnlyList<NotificationActionItem<TAction>> actions,
         string? title = null,
         NotificationOptions? options = null);
 
@@ -711,8 +733,9 @@ Internal tests in `NetDaemon.HassModel.Tests` will verify:
 
 ---
 
-## Open Questions
+## Decisions Made on Open Questions
 
-1. **Default `ClearOnAppStop` behavior:** Should disabling/reloading an app clear its pending notifications on users' phones by default (`true`), or leave them visible (`false`)?
-2. **Built-in `YesNo` convenience overload:** Should `NotificationTargetExtensions` / `INotificationService` ship with a convenience helper like `AskConfirmationAsync(title, message, confirmText: "Yes", cancelText: "No")` returning `Task<bool?>` for the most common binary prompt?
-3. **Handling responses after NetDaemon restart:** Should a future follow-up ADR add a stateless `OnAction(string actionId)` registration API for long-lived notifications whose buttons should still trigger handlers even after NetDaemon restarts?
+1. **Default `ClearOnAppStop` behavior:** Defaults to `false` so quick app reloads do not unexpectedly clear unread notifications; apps can opt in via `ClearOnAppStop = true`.
+2. **Built-in `YesNo` convenience overload:** Included as `AskConfirmationAsync(...) -> Task<bool?>` on both `INotificationService` and `NotificationTargetExtensions` (single and multi-target), returning `true` for confirm, `false` for cancel, and `null` for cleared/timed-out/cancelled.
+3. **Empty `NotificationTargets` generation:** Always generated (with `MobileApps => []` when no legacy `notify.*` services exist) so `AddHomeAssistantGenerated()` stays predictable.
+4. **Handling responses after NetDaemon restart:** Deferred to a future follow-up ADR (`OnAction(string actionId)` stateless registration).
