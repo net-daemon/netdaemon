@@ -12,6 +12,7 @@ internal static class NotificationPayloadBuilder
     public const string ClearNotificationMessage = "clear_notification";
     public const string ReplyActionId = "REPLY";
     public const string UriActionId = "URI";
+    public const string CorrelationIdField = "nd_correlation_id";
 
     public static Dictionary<string, object?> BuildLegacyServicePayload(string message, string? title, object? data)
     {
@@ -82,6 +83,7 @@ internal static class NotificationPayloadBuilder
 
         var data = new Dictionary<string, object?>(StringComparer.Ordinal);
         ApplyOptions(data, options, resolvedTag);
+        data[CorrelationIdField] = correlationId;
 
         var textInputCount = actions.OfType<NotificationAction<TAction>>().Count(a => a.IsTextInput);
         var useSingleReplyConvention = textInputCount == 1;
