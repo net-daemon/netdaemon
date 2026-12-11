@@ -56,12 +56,19 @@ public class NotificationServiceTests
         };
     }
 
-    private static (string Tag, string FirstActionId) ExtractTagAndAction(DispatchedCall call, int actionIndex = 0)
+    private static (string Tag, string FirstActionId, string CorrelationId) ExtractNotificationMetadata(DispatchedCall call, int actionIndex = 0)
     {
         var nestedData = call.Data!["data"].Should().BeOfType<Dictionary<string, object?>>().Subject;
         var tag = nestedData["tag"].Should().BeOfType<string>().Subject;
+        var correlationId = nestedData[NotificationPayloadBuilder.CorrelationIdField].Should().BeOfType<string>().Subject;
         var actions = nestedData["actions"].Should().BeOfType<List<Dictionary<string, object?>>>().Subject;
         var actionId = actions[actionIndex]["action"].Should().BeOfType<string>().Subject;
+        return (tag, actionId, correlationId);
+    }
+
+    private static (string Tag, string FirstActionId) ExtractTagAndAction(DispatchedCall call, int actionIndex = 0)
+    {
+        var (tag, actionId, _) = ExtractNotificationMetadata(call, actionIndex);
         return (tag, actionId);
     }
 
@@ -452,5 +459,172 @@ public class NotificationServiceTests
 
         notificationService.Should().BeSameAs(NotificationServiceResolver.Resolve(haContext));
         haEvents.HasObservers.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task AskAsync_DelayedReplyFromSupersededNotificationWithSameTag_IsIgnoredByNewNotification()
+    {
+        var (haMock, events, calls) = CreateFakeHaContext();
+        using var service = new NotificationService(haMock.Object);
+        var target = service.Target("mobile_app_tomas_iphone");
+
+        var firstAsk = service.AskAsync(
+            target,
+            message: "First PIN prompt",
+            actions: [NotificationAction.TextInput(AlarmAction.Disarm, "Disarm")],
+            options: new NotificationOptions { Tag = "shared_pin_tag", AutoClearOnComplete = false });
+
+        var secondAsk = service.AskAsync(
+            target,
+            message: "Second PIN prompt",
+            actions: [NotificationAction.TextInput(AlarmAction.Disarm, "Disarm")],
+            options: new NotificationOptions { Tag = "shared_pin_tag", AutoClearOnComplete = false });
+
+        (await firstAsk).Outcome.Should().Be(NotificationOutcome.Cancelled);
+
+        var (_, _, firstCorrelationId) = ExtractNotificationMetadata(calls[0]);
+        var (_, _, secondCorrelationId) = ExtractNotificationMetadata(calls[1]);
+        firstCorrelationId.Should().NotBe(secondCorrelationId);
+
+        // Delayed REPLY from the first notification arrives after replacement -> must be ignored
+        events.OnNext(CreateHaEvent("mobile_app_notification_action", new
+        {
+            action = "REPLY",
+            tag = "shared_pin_tag",
+            nd_correlation_id = firstCorrelationId,
+            reply_text = "stale-pin"
+        }));
+
+        secondAsk.IsCompleted.Should().BeFalse();
+
+        // Actual REPLY from the second notification arrives -> completes secondAsk
+        events.OnNext(CreateHaEvent("mobile_app_notification_action", new
+        {
+            action = "REPLY",
+            tag = "shared_pin_tag",
+            nd_correlation_id = secondCorrelationId,
+            reply_text = "fresh-pin"
+        }));
+
+        var secondResponse = await secondAsk;
+        secondResponse.Outcome.Should().Be(NotificationOutcome.ActionSelected);
+        secondResponse.Action.Should().Be(AlarmAction.Disarm);
+        secondResponse.ReplyText.Should().Be("fresh-pin");
+    }
+
+    [Fact]
+    public async Task AskAsync_DelayedClearedEventFromSupersededNotificationWithSameTag_IsIgnoredByNewNotification()
+    {
+        var (haMock, events, calls) = CreateFakeHaContext();
+        using var service = new NotificationService(haMock.Object);
+        var target = service.Target("mobile_app_tomas_iphone");
+
+        var firstAsk = service.AskAsync(
+            target,
+            message: "First prompt",
+            actions: [NotificationAction.Button(GarageAction.Close, "Close")],
+            options: new NotificationOptions { Tag = "shared_clear_tag", AutoClearOnComplete = false });
+
+        var secondAsk = service.AskAsync(
+            target,
+            message: "Second prompt",
+            actions: [NotificationAction.Button(GarageAction.Close, "Close")],
+            options: new NotificationOptions { Tag = "shared_clear_tag", AutoClearOnComplete = false });
+
+        (await firstAsk).Outcome.Should().Be(NotificationOutcome.Cancelled);
+
+        var (_, _, firstCorrelationId) = ExtractNotificationMetadata(calls[0]);
+        var (_, secondActionId, secondCorrelationId) = ExtractNotificationMetadata(calls[1]);
+
+        // Delayed cleared event from the first notification must not clear the second prompt
+        events.OnNext(CreateHaEvent("mobile_app_notification_cleared", new
+        {
+            tag = "shared_clear_tag",
+            nd_correlation_id = firstCorrelationId
+        }));
+
+        secondAsk.IsCompleted.Should().BeFalse();
+
+        events.OnNext(CreateHaEvent("mobile_app_notification_action", new
+        {
+            action = secondActionId,
+            tag = "shared_clear_tag",
+            nd_correlation_id = secondCorrelationId
+        }));
+
+        var secondResponse = await secondAsk;
+        secondResponse.Outcome.Should().Be(NotificationOutcome.ActionSelected);
+        secondResponse.Action.Should().Be(GarageAction.Close);
+    }
+
+    [Fact]
+    public async Task TwoAppsWithSameExplicitTag_DoNotCrossDeliverButtonsReplyOrClearedEvents()
+    {
+        // Two separate app-scoped NotificationService instances listening to the same global HA event stream
+        var (haMock, events, calls) = CreateFakeHaContext();
+        using var appAService = new NotificationService(haMock.Object);
+        using var appBService = new NotificationService(haMock.Object);
+
+        var appATarget = appAService.Target("mobile_app_tomas_iphone");
+        var appBTarget = appBService.Target("mobile_app_tomas_iphone");
+
+        var appAAsk = appAService.AskAsync(
+            appATarget,
+            message: "App A prompt",
+            actions:
+            [
+                NotificationAction.TextInput(AlarmAction.Disarm, "Reply A"),
+                NotificationAction.Button(AlarmAction.KeepArmed, "Keep A")
+            ],
+            options: new NotificationOptions { Tag = "colliding_tag", AutoClearOnComplete = false });
+
+        var appBAsk = appBService.AskAsync(
+            appBTarget,
+            message: "App B prompt",
+            actions:
+            [
+                NotificationAction.TextInput(AlarmAction.Disarm, "Reply B"),
+                NotificationAction.Button(AlarmAction.KeepArmed, "Keep B")
+            ],
+            options: new NotificationOptions { Tag = "colliding_tag", AutoClearOnComplete = false });
+
+        var (_, appAButtonId, appACorrelationId) = ExtractNotificationMetadata(calls[0], actionIndex: 1);
+        var (_, _, appBCorrelationId) = ExtractNotificationMetadata(calls[1], actionIndex: 1);
+        appACorrelationId.Should().NotBe(appBCorrelationId);
+
+        // App B receives a REPLY -> App A must ignore it
+        events.OnNext(CreateHaEvent("mobile_app_notification_action", new
+        {
+            action = "REPLY",
+            tag = "colliding_tag",
+            nd_correlation_id = appBCorrelationId,
+            reply_text = "for-app-b"
+        }));
+
+        var appBResponse = await appBAsk;
+        appBResponse.Outcome.Should().Be(NotificationOutcome.ActionSelected);
+        appBResponse.ReplyText.Should().Be("for-app-b");
+        appAAsk.IsCompleted.Should().BeFalse();
+
+        // A cleared event for App B must also be ignored by App A
+        events.OnNext(CreateHaEvent("mobile_app_notification_cleared", new
+        {
+            tag = "colliding_tag",
+            nd_correlation_id = appBCorrelationId
+        }));
+
+        appAAsk.IsCompleted.Should().BeFalse();
+
+        // App A receives its own button tap -> completes cleanly
+        events.OnNext(CreateHaEvent("mobile_app_notification_action", new
+        {
+            action = appAButtonId,
+            tag = "colliding_tag",
+            nd_correlation_id = appACorrelationId
+        }));
+
+        var appAResponse = await appAAsk;
+        appAResponse.Outcome.Should().Be(NotificationOutcome.ActionSelected);
+        appAResponse.Action.Should().Be(AlarmAction.KeepArmed);
     }
 }

@@ -66,6 +66,7 @@ public class NotificationPayloadBuilderTests
         var built = NotificationPayloadBuilder.BuildActionableData("garage_open", "abc12345", actions, options, logger: null);
 
         built.Tag.Should().Be("garage_open");
+        built.Data[NotificationPayloadBuilder.CorrelationIdField].Should().Be("abc12345");
         built.ActionMap.Should().ContainKey("nd:abc12345:0").WhoseValue.Should().Be(TestAction.Approve);
         built.HasSingleTextInput.Should().BeFalse();
 

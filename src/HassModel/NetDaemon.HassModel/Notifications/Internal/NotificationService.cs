@@ -323,10 +323,13 @@ internal sealed class NotificationService : INotificationService, IAsyncDisposab
 
         var tag = TryGetStringProperty(dataElement, "tag");
         var deviceId = TryGetStringProperty(dataElement, "device_id");
+        var eventCorrelationId = TryGetStringProperty(dataElement, NotificationPayloadBuilder.CorrelationIdField);
 
         if (string.Equals(haEvent.EventType, ClearedEventType, StringComparison.Ordinal))
         {
-            if (!string.IsNullOrEmpty(tag) && _pendingByTag.TryGetValue(tag, out var clearedPending))
+            if (!string.IsNullOrEmpty(tag) &&
+                _pendingByTag.TryGetValue(tag, out var clearedPending) &&
+                CorrelationMatches(eventCorrelationId, clearedPending.CorrelationId))
             {
                 var respondedTarget = ResolveRespondedTarget(clearedPending.Targets, deviceId);
                 clearedPending.HandleCleared(respondedTarget, deviceId, dataElement);
@@ -352,7 +355,7 @@ internal sealed class NotificationService : INotificationService, IAsyncDisposab
             _pendingByWireActionId.TryGetValue(actionId, out pending);
         }
 
-        if (pending is null)
+        if (pending is null || !CorrelationMatches(eventCorrelationId, pending.CorrelationId))
         {
             return;
         }
@@ -445,6 +448,10 @@ internal sealed class NotificationService : INotificationService, IAsyncDisposab
         return list;
     }
 
+    private static bool CorrelationMatches(string? eventCorrelationId, string expectedCorrelationId) =>
+        string.IsNullOrEmpty(eventCorrelationId) ||
+        string.Equals(eventCorrelationId, expectedCorrelationId, StringComparison.Ordinal);
+
     private static string? TryGetStringProperty(JsonElement obj, string propertyName)
     {
         if (obj.TryGetProperty(propertyName, out var prop) && prop.ValueKind == JsonValueKind.String)
@@ -530,6 +537,7 @@ internal sealed class NotificationService : INotificationService, IAsyncDisposab
 internal interface IPendingNotification
 {
     string Tag { get; }
+    string CorrelationId { get; }
     bool ClearOnAppStop { get; }
     IReadOnlyList<INotificationTarget> Targets { get; }
     IEnumerable<string> UniqueWireActionIds { get; }
@@ -570,7 +578,7 @@ internal sealed class NotificationHandle<TAction> : INotificationHandle<TAction>
     }
 
     public string Tag { get; }
-    internal string CorrelationId { get; }
+    public string CorrelationId { get; }
     internal IReadOnlyList<NotificationActionItem<TAction>> Actions { get; }
     public bool ClearOnAppStop { get; }
     public IReadOnlyList<INotificationTarget> Targets { get; }
