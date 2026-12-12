@@ -37,6 +37,34 @@ public static class NotificationTargetExtensions
     }
 
     /// <summary>
+    /// Sends a notification to this target and returns a handle to update or clear it later, or to observe its dismissal.
+    /// The notification always carries a tag: <see cref="NotificationOptions.Tag"/> when supplied, otherwise a generated one.
+    /// </summary>
+    public static INotificationHandle SendTracked(
+        this INotificationTarget target,
+        string message,
+        string? title = null,
+        NotificationOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        return NotificationServiceResolver.Resolve(target.HaContext).SendTracked(target, message, title, options);
+    }
+
+    /// <summary>
+    /// Sends a notification to all targets in this sequence and returns a handle to update or clear it later, or to observe its dismissal.
+    /// The notification always carries a tag: <see cref="NotificationOptions.Tag"/> when supplied, otherwise a generated one.
+    /// </summary>
+    public static INotificationHandle SendTracked(
+        this IEnumerable<INotificationTarget> targets,
+        string message,
+        string? title = null,
+        NotificationOptions? options = null)
+    {
+        var targetList = MaterializeNonEmptyTargets(targets);
+        return NotificationServiceResolver.Resolve(targetList[0].HaContext).SendTracked(targetList, message, title, options);
+    }
+
+    /// <summary>
     /// Sends an actionable notification to this target and awaits the user's response.
     /// </summary>
     public static Task<NotificationResponse<TAction>> AskAsync<TAction>(
