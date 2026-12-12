@@ -4,6 +4,12 @@ namespace NetDaemon.HassModel.Notifications;
 /// Handle to a live actionable notification, supporting reactive observation, awaiting responses, in-place updates, and dismissal.
 /// </summary>
 /// <typeparam name="TAction">The strongly-typed action key type.</typeparam>
+/// <remarks>
+/// The handle holds its own state and is not retained by NetDaemon: if you drop it without observing it, it is simply
+/// garbage collected. <see cref="Responses"/> only listens for Home Assistant events while subscribed, like any other Rx
+/// stream, and completes when <see cref="Clear"/> or <see cref="IDisposable.Dispose"/> is called, when a new actionable
+/// notification is sent with the same <see cref="Tag"/>, or when the app stops.
+/// </remarks>
 public interface INotificationHandle<TAction> : IDisposable
 {
     /// <summary>

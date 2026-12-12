@@ -588,15 +588,15 @@ sequenceDiagram
     participant PhoneB as Anna Pixel
 
     App->>Svc: [TomasIphone, AnnaPixel].AskAsync(actions, tag, timeout)
-    Svc->>Svc: Generate correlationId & wire action IDs
-    Svc->>Svc: Register PendingNotification in ConcurrentDictionary[tag]
+    Svc->>Svc: Generate correlationId & wire action IDs, create handle
+    Svc->>HA: Subscribe to notification events (shared, ref-counted)
     Svc->>HA: DispatchNotification(PhoneA) -> notify.* or notify.send_message
     Svc->>HA: DispatchNotification(PhoneB) -> notify.* or notify.send_message
     HA-->>PhoneA: Push notification
     HA-->>PhoneB: Push notification
     PhoneA-->>HA: Tap "Close now"
     HA-->>Svc: Event: mobile_app_notification_action (action, tag, device_id)
-    Svc->>Svc: Match pending entry & map wire ID -> GarageDoorAction.Close
+    Svc->>Svc: Handle filters on correlationId & maps wire ID -> GarageDoorAction.Close
     Svc->>HA: DispatchNotification(PhoneB, "clear_notification", tag)
     Svc-->>App: NotificationResponse(ActionSelected, Close, RespondedTarget=TomasIphone)
 ```
@@ -604,12 +604,12 @@ sequenceDiagram
 #### Wire-Format Details & iOS/Android Compatibility
 1. **Correlation Tag**:
    - Every actionable notification is guaranteed to have a `tag`. If `options.Tag` is omitted, the service generates `nd-{shortScopeHash}-{shortGuid}`.
-   - If a new actionable notification is sent with a `tag` that already has an active `PendingNotification`, the previous pending waiter is completed with `NotificationOutcome.Cancelled` and replaced cleanly (mirroring how iOS/Android replace the notification in-place).
+   - If a new actionable notification is sent with a `tag` that an observed handle already uses, that handle's streams complete (pending waiters get `NotificationOutcome.Cancelled`), mirroring how iOS/Android replace the notification in-place.
 2. **Action ID Encoding**:
    - Standard button actions are encoded as `nd:{correlationId}:{index}` on the wire, preventing collisions across apps and removing string-length/character restrictions on user action keys.
    - **Text Input actions**:
      - On Android, inline reply requires `action: "REPLY"`. On iOS, `behavior: "textInput"` works with both `"REPLY"` and custom IDs.
-     - When a notification contains a single `TextInput` action, the serializer emits `action: "REPLY"` **and** `behavior: "textInput"` (along with `textInputPlaceholder` and `textInputButtonTitle`). When `mobile_app_notification_action` arrives with `action == "REPLY"`, the service correlates it via the event's `tag` to the exact `PendingNotification` and maps it back to the user's typed `TAction` key + `reply_text`.
+     - When a notification contains a single `TextInput` action, the serializer emits `action: "REPLY"` **and** `behavior: "textInput"` (along with `textInputPlaceholder` and `textInputButtonTitle`). When `mobile_app_notification_action` arrives with `action == "REPLY"`, the handle with that exact `tag` (and matching `nd_correlation_id`) maps it back to the user's typed `TAction` key + `reply_text`.
      - If a user registers more than one `TextInput` action on a single notification, the serializer falls back to unique `nd:{correlationId}:{index}` IDs with `behavior: "textInput"` and logs a warning that multiple text inputs are iOS-only.
    - **URI actions**:
      - Serialized with `action: "URI"` and `uri: action.Uri`, which works on both Android and iOS.
@@ -629,10 +629,16 @@ sequenceDiagram
 ### 6. App Lifecycle & Zero Overhead
 
 - **Lazy activation**: `AppScopedHaContextProvider` creates `NotificationService` lazily on first access. Apps that never use notifications allocate nothing and create zero event subscriptions.
+- **No handle registry**: The service keeps no references to the handles it returns. Each handle holds its own tag, correlation ID, targets and action map, and its `Responses` stream filters one shared, ref-counted subscription to `IHaContext.Events`. Consequences:
+  - A handle nobody observes is garbage collected as soon as the caller drops it; sending many actionable notifications without clearing them does not accumulate state.
+  - `IHaContext.Events` is only subscribed while at least one handle stream is observed (e.g. during an `AskAsync`).
+  - An observed handle keeps working even if the caller drops the handle variable: the subscription, not the handle, defines the lifetime, as with any Rx stream. Unsubscribe (or `Clear`/`Dispose` the handle) to stop.
+  - Superseding by tag only affects handles that are observed at the moment the new notification is sent; `AskAsync` subscribes before it dispatches, so it never misses a fast response.
+  - GC-based cleanup (finalizers or weak references to handles) was rejected: a handle that is still being observed could be collected and silently stop delivering responses.
 - **Scoped cleanup (`IAsyncDisposable`)**: When an app is disabled, reloaded, or disposed:
-  - Its `IHaContext.Events` subscription is disposed automatically.
+  - All handle streams complete and the `IHaContext.Events` subscription is disposed.
   - All pending `AskAsync` tasks are completed cleanly with `NotificationOutcome.Cancelled` (or `OperationCanceledException` when triggered by the caller's `CancellationToken`).
-  - If `options.ClearOnAppStop` is enabled, active notifications are cleared via `clear_notification`.
+  - If `options.ClearOnAppStop` is enabled, active notifications are cleared via `clear_notification`. This is the only per-notification state the service keeps: tag, targets and correlation ID (never the handle), removed when the handle is cleared or disposed or the tag is reused.
 - Timeouts use .NET's `TimeProvider` (resolved optionally from DI, defaulting to `TimeProvider.System`), enabling deterministic, instant timeout testing with `FakeTimeProvider`.
 
 ### 7. Backwards Compatibility
@@ -685,6 +691,7 @@ Internal tests in `NetDaemon.HassModel.Tests` will verify:
 - Both `INotifyEntityCore` (`notify.send_message` with and without `data`) and `NotificationTarget` (`notify.<service>`) dispatch paths.
 - Wire payload serialization for iOS/Android (buttons, single/multiple text inputs, URI, camera entity, critical alerts, `AdditionalData` merge).
 - Correlation across concurrent prompts, duplicate `tag` superseding, `mobile_app_notification_cleared`, timeout via `FakeTimeProvider`, multi-target `clear_notification`, mixed entity + legacy service broadcasts, and scoped app disposal cleanup.
+- Handle lifetime: unobserved handles are garbage collected, `IHaContext.Events` is only subscribed while a handle is observed, observed handles keep working after the caller drops them, closed handles complete immediately, and `AskAsync` catches responses emitted during dispatch.
 - `NotificationTargetsGenerator` output (prefix stripping, collision handling, `AddHomeAssistantGenerated` registration) and `NotifyEntity` implementing `INotifyEntityCore`.
 
 ---

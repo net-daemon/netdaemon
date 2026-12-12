@@ -1,7 +1,32 @@
 using System.Collections.Concurrent;
+using System.Reactive;
 
 namespace NetDaemon.HassModel.Notifications.Internal;
 
+/// <summary>
+/// A parsed <c>mobile_app_notification_action</c> or <c>mobile_app_notification_cleared</c> event.
+/// </summary>
+internal sealed record NotificationEvent(
+    bool IsCleared,
+    string? Tag,
+    string? ActionId,
+    string? CorrelationId,
+    string? DeviceId,
+    string? ReplyText,
+    JsonElement Data);
+
+/// <summary>
+/// App-scoped notification service.
+/// </summary>
+/// <remarks>
+/// The service holds no references to the handles it returns. Each handle carries its own tag, correlation ID, targets
+/// and action map, and filters the shared Home Assistant event stream only while something subscribes to it
+/// (<see cref="INotificationHandle{TAction}.Responses"/> or <see cref="INotificationHandle{TAction}.WaitForResponseAsync"/>).
+/// A handle nobody observes can be garbage collected as soon as the caller drops it, and the service subscribes to
+/// Home Assistant events only while at least one handle is observed. The only per-notification state is the small
+/// <c>ClearOnAppStop</c> list, which holds tags and targets (never handles) for notifications that explicitly asked to be
+/// cleared when the app stops.
+/// </remarks>
 internal sealed class NotificationService : INotificationService, IAsyncDisposable, IDisposable
 {
     private const string ActionEventType = "mobile_app_notification_action";
@@ -13,12 +38,21 @@ internal sealed class NotificationService : INotificationService, IAsyncDisposab
     private readonly ILogger? _logger;
     private readonly string _scopePrefix = Guid.NewGuid().ToString("N")[..6];
 
-    private readonly Lock _subscriptionLock = new();
-    private IDisposable? _eventSubscription;
-    private bool _disposed;
+    // Shared, ref-counted subscription to the Home Assistant notification events.
+    private readonly IObservable<NotificationEvent> _events;
 
-    private readonly ConcurrentDictionary<string, IPendingNotification> _pendingByTag = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, IPendingNotification> _pendingByWireActionId = new(StringComparer.Ordinal);
+    // Emits (tag, correlationId) for every actionable notification sent, so observed handles with the
+    // same tag but an older correlation ID complete (the phone replaced their notification).
+    private readonly ISubject<(string Tag, string CorrelationId)> _sent = Subject.Synchronize(new Subject<(string Tag, string CorrelationId)>());
+
+    // Completes when the app stops; late subscribers complete immediately.
+    [SuppressMessage("Usage", "CA2213:Disposable fields should be disposed", Justification = "Must stay usable after completion so late subscribers complete instead of throwing ObjectDisposedException.")]
+    private readonly AsyncSubject<Unit> _stopped = new();
+
+    private readonly ConcurrentDictionary<string, ClearOnAppStopEntry> _clearOnAppStop = new(StringComparer.Ordinal);
+    private int _disposed;
+
+    private sealed record ClearOnAppStopEntry(IReadOnlyList<INotificationTarget> Targets, string CorrelationId);
 
     public NotificationService(
         IHaContext haContext,
@@ -32,7 +66,16 @@ internal sealed class NotificationService : INotificationService, IAsyncDisposab
         _haRegistry = haRegistry;
         _timeProvider = timeProvider ?? TimeProvider.System;
         _logger = logger;
+
+        _events = Observable.Defer(() => _haContext.Events)
+            .Select(TryParseEvent)
+            .Where(e => e is not null)
+            .Select(e => e!)
+            .Publish()
+            .RefCount();
     }
+
+    private bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
     public NotificationTarget Target(string serviceName, string? displayName = null)
     {
@@ -98,11 +141,18 @@ internal sealed class NotificationService : INotificationService, IAsyncDisposab
         CancellationToken cancellationToken = default)
     {
         var targetList = ValidateNonEmptyTargets(targets);
+        ValidateTimeout(timeout);
         var autoClear = options?.AutoClearOnComplete ?? true;
         var isSticky = options?.Sticky ?? false;
 
-        using var handle = SendActionableCore(targetList, message, actions, title, options);
-        var response = await handle.WaitForResponseAsync(timeout, cancellationToken).ConfigureAwait(false);
+        using var handle = CreateActionable(targetList, message, actions, options, out var data);
+
+        // Start listening before dispatching, so a response can never arrive before we observe it.
+        var responseTask = handle.WaitForResponseAsync(timeout, cancellationToken);
+        Announce(handle.Tag, handle.CorrelationId, targetList, options);
+        Dispatch(targetList, message, title, data);
+
+        var response = await responseTask.ConfigureAwait(false);
 
         if (autoClear)
         {
@@ -200,93 +250,17 @@ internal sealed class NotificationService : INotificationService, IAsyncDisposab
         }
     }
 
-    private NotificationHandle<TAction> SendActionableCore<TAction>(
-        List<INotificationTarget> targets,
-        string message,
-        IReadOnlyList<NotificationActionItem<TAction>> actions,
-        string? title,
-        NotificationOptions? options)
-    {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        ArgumentException.ThrowIfNullOrEmpty(message);
-
-        var correlationId = Guid.NewGuid().ToString("N")[..8];
-        var resolvedTag = string.IsNullOrWhiteSpace(options?.Tag)
-            ? $"nd-{_scopePrefix}-{correlationId}"
-            : options.Tag;
-
-        var built = NotificationPayloadBuilder.BuildActionableData(resolvedTag, correlationId, actions, options, _logger);
-
-        EnsureSubscribed();
-
-        var handle = new NotificationHandle<TAction>(
-            this,
-            resolvedTag,
-            correlationId,
-            targets,
-            actions,
-            built,
-            options?.ClearOnAppStop ?? false,
-            _timeProvider);
-
-        RegisterPending(handle);
-
-        foreach (var target in targets)
-        {
-            target.DispatchNotification(message, title, built.Data);
-        }
-
-        return handle;
-    }
-
-    private void EnsureSubscribed()
-    {
-        if (Volatile.Read(ref _eventSubscription) is not null)
-        {
-            return;
-        }
-
-        lock (_subscriptionLock)
-        {
-            if (Volatile.Read(ref _eventSubscription) is not null || _disposed)
-            {
-                return;
-            }
-
-            Volatile.Write(
-                ref _eventSubscription,
-                _haContext.Events
-                    .Where(e => string.Equals(e.EventType, ActionEventType, StringComparison.Ordinal) ||
-                                string.Equals(e.EventType, ClearedEventType, StringComparison.Ordinal))
-                    .Subscribe(OnNotificationEvent));
-        }
-    }
-
-    private void RegisterPending(IPendingNotification pending)
-    {
-        if (_pendingByTag.TryGetValue(pending.Tag, out var existing) && !ReferenceEquals(existing, pending))
-        {
-            UnregisterPending(existing);
-            existing.CancelFromSuperseded();
-        }
-
-        _pendingByTag[pending.Tag] = pending;
-
-        foreach (var wireId in pending.UniqueWireActionIds)
-        {
-            _pendingByWireActionId[wireId] = pending;
-        }
-    }
-
-    internal void UnregisterPending(IPendingNotification pending)
-    {
-        _pendingByTag.TryRemove(new KeyValuePair<string, IPendingNotification>(pending.Tag, pending));
-
-        foreach (var wireId in pending.UniqueWireActionIds)
-        {
-            _pendingByWireActionId.TryRemove(new KeyValuePair<string, IPendingNotification>(wireId, pending));
-        }
-    }
+    /// <summary>
+    /// Notification events that match the given tag's correlation ID, until a newer notification with the same tag
+    /// is sent or the app stops.
+    /// </summary>
+    internal IObservable<NotificationEvent> EventsFor(string tag, string correlationId) =>
+        _events
+            .Where(e => CorrelationMatches(e.CorrelationId, correlationId))
+            .TakeUntil(_sent.Where(s =>
+                string.Equals(s.Tag, tag, StringComparison.Ordinal) &&
+                !string.Equals(s.CorrelationId, correlationId, StringComparison.Ordinal)))
+            .TakeUntil(_stopped);
 
     internal void UpdateNotification<TAction>(
         NotificationHandle<TAction> handle,
@@ -294,7 +268,7 @@ internal sealed class NotificationService : INotificationService, IAsyncDisposab
         string? title,
         NotificationOptions? options)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
         ArgumentException.ThrowIfNullOrEmpty(message);
 
         var updatedOptions = options is null
@@ -308,64 +282,23 @@ internal sealed class NotificationService : INotificationService, IAsyncDisposab
             updatedOptions,
             _logger);
 
-        foreach (var target in handle.Targets)
-        {
-            target.DispatchNotification(message, title, built.Data);
-        }
+        Dispatch(handle.Targets, message, title, built.Data);
     }
 
-    private void OnNotificationEvent(Event haEvent)
+    /// <summary>
+    /// Forgets the <c>ClearOnAppStop</c> request of a handle that was cleared or disposed, unless a newer
+    /// notification with the same tag has replaced it.
+    /// </summary>
+    internal void ForgetClearOnAppStop(string tag, string correlationId)
     {
-        if (haEvent.DataElement is not { ValueKind: JsonValueKind.Object } dataElement)
+        if (_clearOnAppStop.TryGetValue(tag, out var entry) &&
+            string.Equals(entry.CorrelationId, correlationId, StringComparison.Ordinal))
         {
-            return;
+            _clearOnAppStop.TryRemove(new KeyValuePair<string, ClearOnAppStopEntry>(tag, entry));
         }
-
-        var tag = TryGetStringProperty(dataElement, "tag");
-        var deviceId = TryGetStringProperty(dataElement, "device_id");
-        var eventCorrelationId = TryGetStringProperty(dataElement, NotificationPayloadBuilder.CorrelationIdField);
-
-        if (string.Equals(haEvent.EventType, ClearedEventType, StringComparison.Ordinal))
-        {
-            if (!string.IsNullOrEmpty(tag) &&
-                _pendingByTag.TryGetValue(tag, out var clearedPending) &&
-                CorrelationMatches(eventCorrelationId, clearedPending.CorrelationId))
-            {
-                var respondedTarget = ResolveRespondedTarget(clearedPending.Targets, deviceId);
-                clearedPending.HandleCleared(respondedTarget, deviceId, dataElement);
-            }
-
-            return;
-        }
-
-        var actionId = TryGetStringProperty(dataElement, "action");
-        if (string.IsNullOrEmpty(actionId))
-        {
-            return;
-        }
-
-        IPendingNotification? pending = null;
-        if (!string.IsNullOrEmpty(tag))
-        {
-            _pendingByTag.TryGetValue(tag, out pending);
-        }
-
-        if (pending is null && !string.Equals(actionId, NotificationPayloadBuilder.ReplyActionId, StringComparison.Ordinal))
-        {
-            _pendingByWireActionId.TryGetValue(actionId, out pending);
-        }
-
-        if (pending is null || !CorrelationMatches(eventCorrelationId, pending.CorrelationId))
-        {
-            return;
-        }
-
-        var replyText = TryGetStringProperty(dataElement, "reply_text");
-        var target = ResolveRespondedTarget(pending.Targets, deviceId);
-        pending.HandleAction(actionId, replyText, target, deviceId, dataElement);
     }
 
-    private INotificationTarget? ResolveRespondedTarget(IReadOnlyList<INotificationTarget> targets, string? deviceId)
+    internal INotificationTarget? ResolveRespondedTarget(IReadOnlyList<INotificationTarget> targets, string? deviceId)
     {
         if (targets.Count == 1)
         {
@@ -411,6 +344,93 @@ internal sealed class NotificationService : INotificationService, IAsyncDisposab
         return null;
     }
 
+    private NotificationHandle<TAction> SendActionableCore<TAction>(
+        List<INotificationTarget> targets,
+        string message,
+        IReadOnlyList<NotificationActionItem<TAction>> actions,
+        string? title,
+        NotificationOptions? options)
+    {
+        var handle = CreateActionable(targets, message, actions, options, out var data);
+        Announce(handle.Tag, handle.CorrelationId, targets, options);
+        Dispatch(targets, message, title, data);
+        return handle;
+    }
+
+    private NotificationHandle<TAction> CreateActionable<TAction>(
+        List<INotificationTarget> targets,
+        string message,
+        IReadOnlyList<NotificationActionItem<TAction>> actions,
+        NotificationOptions? options,
+        out Dictionary<string, object?> data)
+    {
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        ArgumentException.ThrowIfNullOrEmpty(message);
+
+        var correlationId = Guid.NewGuid().ToString("N")[..8];
+        var resolvedTag = string.IsNullOrWhiteSpace(options?.Tag)
+            ? $"nd-{_scopePrefix}-{correlationId}"
+            : options.Tag;
+        var built = NotificationPayloadBuilder.BuildActionableData(resolvedTag, correlationId, actions, options, _logger);
+
+        data = built.Data;
+        return new NotificationHandle<TAction>(this, resolvedTag, correlationId, targets, actions, built, _timeProvider);
+    }
+
+    /// <summary>
+    /// Records that an actionable notification is about to be sent: completes observed handles that it replaces on
+    /// the device, and remembers or forgets its tag for <c>ClearOnAppStop</c>.
+    /// </summary>
+    private void Announce(string tag, string correlationId, IReadOnlyList<INotificationTarget> targets, NotificationOptions? options)
+    {
+        _sent.OnNext((tag, correlationId));
+
+        if (options?.ClearOnAppStop ?? false)
+        {
+            _clearOnAppStop[tag] = new ClearOnAppStopEntry(targets, correlationId);
+        }
+        else
+        {
+            // The notification that asked to be cleared on stop (if any) was just replaced on the device.
+            _clearOnAppStop.TryRemove(tag, out _);
+        }
+    }
+
+    private static void Dispatch(
+        IReadOnlyList<INotificationTarget> targets,
+        string message,
+        string? title,
+        Dictionary<string, object?> data)
+    {
+        foreach (var target in targets)
+        {
+            target.DispatchNotification(message, title, data);
+        }
+    }
+
+    private static NotificationEvent? TryParseEvent(Event haEvent)
+    {
+        var isCleared = string.Equals(haEvent.EventType, ClearedEventType, StringComparison.Ordinal);
+        if (!isCleared && !string.Equals(haEvent.EventType, ActionEventType, StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        if (haEvent.DataElement is not { ValueKind: JsonValueKind.Object } dataElement)
+        {
+            return null;
+        }
+
+        return new NotificationEvent(
+            isCleared,
+            TryGetStringProperty(dataElement, "tag"),
+            isCleared ? null : TryGetStringProperty(dataElement, "action"),
+            TryGetStringProperty(dataElement, NotificationPayloadBuilder.CorrelationIdField),
+            TryGetStringProperty(dataElement, "device_id"),
+            TryGetStringProperty(dataElement, "reply_text"),
+            dataElement.Clone());
+    }
+
     private void ClearRemainingTargets(
         IReadOnlyList<INotificationTarget> targets,
         string tag,
@@ -446,6 +466,14 @@ internal sealed class NotificationService : INotificationService, IAsyncDisposab
         }
 
         return list;
+    }
+
+    internal static void ValidateTimeout(TimeSpan? timeout)
+    {
+        if (timeout.HasValue && timeout.Value <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(timeout), "Timeout must be greater than zero.");
+        }
     }
 
     private static bool CorrelationMatches(string? eventCorrelationId, string expectedCorrelationId) =>
@@ -498,64 +526,44 @@ internal sealed class NotificationService : INotificationService, IAsyncDisposab
 
     public void Dispose()
     {
-        if (_disposed)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return;
         }
 
-        _disposed = true;
-
-        lock (_subscriptionLock)
+        foreach (var (tag, entry) in _clearOnAppStop.ToArray())
         {
-            _eventSubscription?.Dispose();
-            _eventSubscription = null;
-        }
-
-        var active = _pendingByTag.Values.ToArray();
-        _pendingByTag.Clear();
-        _pendingByWireActionId.Clear();
-
-        foreach (var pending in active)
-        {
-            if (pending.ClearOnAppStop)
+            try
             {
-                try
-                {
-                    Clear(pending.Targets, pending.Tag);
-                }
-                catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
-                {
-                    _logger?.LogDebug(ex, "Skipped clearing notification '{Tag}' during app shutdown because context is no longer active.", pending.Tag);
-                }
+                Clear(entry.Targets, tag);
             }
-
-            pending.CancelFromAppStop();
+            catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
+            {
+                _logger?.LogDebug(ex, "Skipped clearing notification '{Tag}' during app shutdown because context is no longer active.", tag);
+            }
         }
+
+        _clearOnAppStop.Clear();
+
+        // Completes every observed handle stream; pending waiters return NotificationOutcome.Cancelled.
+        _stopped.OnNext(Unit.Default);
+        _stopped.OnCompleted();
     }
 }
 
-internal interface IPendingNotification
-{
-    string Tag { get; }
-    string CorrelationId { get; }
-    bool ClearOnAppStop { get; }
-    IReadOnlyList<INotificationTarget> Targets { get; }
-    IEnumerable<string> UniqueWireActionIds { get; }
-
-    void HandleAction(string wireActionId, string? replyText, INotificationTarget? respondedTarget, string? deviceId, JsonElement rawEventData);
-    void HandleCleared(INotificationTarget? respondedTarget, string? deviceId, JsonElement rawEventData);
-    void CancelFromSuperseded();
-    void CancelFromAppStop();
-}
-
-internal sealed class NotificationHandle<TAction> : INotificationHandle<TAction>, IPendingNotification
+/// <summary>
+/// Handle to an actionable notification. The handle holds all of its own state; nothing outside it references the handle.
+/// </summary>
+internal sealed class NotificationHandle<TAction> : INotificationHandle<TAction>
 {
     private readonly NotificationService _service;
     private readonly BuiltActionablePayload<TAction> _payload;
     private readonly TimeProvider _timeProvider;
-    private readonly Subject<NotificationResponse<TAction>> _responses = new();
-    private readonly Lock _stateLock = new();
-    private bool _completed;
+
+    // Completes when the handle is cleared or disposed; late subscribers complete immediately.
+    [SuppressMessage("Usage", "CA2213:Disposable fields should be disposed", Justification = "Must stay usable after completion so late subscribers complete instead of throwing ObjectDisposedException.")]
+    private readonly AsyncSubject<Unit> _closed = new();
+    private int _isClosed;
 
     public NotificationHandle(
         NotificationService service,
@@ -564,7 +572,6 @@ internal sealed class NotificationHandle<TAction> : INotificationHandle<TAction>
         IReadOnlyList<INotificationTarget> targets,
         IReadOnlyList<NotificationActionItem<TAction>> actions,
         BuiltActionablePayload<TAction> payload,
-        bool clearOnAppStop,
         TimeProvider timeProvider)
     {
         _service = service;
@@ -573,41 +580,35 @@ internal sealed class NotificationHandle<TAction> : INotificationHandle<TAction>
         Targets = targets;
         Actions = actions;
         _payload = payload;
-        ClearOnAppStop = clearOnAppStop;
         _timeProvider = timeProvider;
     }
 
     public string Tag { get; }
     public string CorrelationId { get; }
-    internal IReadOnlyList<NotificationActionItem<TAction>> Actions { get; }
-    public bool ClearOnAppStop { get; }
     public IReadOnlyList<INotificationTarget> Targets { get; }
-    public IObservable<NotificationResponse<TAction>> Responses => _responses.AsObservable();
+    internal IReadOnlyList<NotificationActionItem<TAction>> Actions { get; }
 
-    public IEnumerable<string> UniqueWireActionIds =>
-        _payload.ActionMap.Keys.Where(k => !string.Equals(k, NotificationPayloadBuilder.ReplyActionId, StringComparison.Ordinal));
+    /// <summary>
+    /// Responses for this handle, until it is cleared or disposed, superseded by a newer notification with the same
+    /// tag, or the app stops. Listens for Home Assistant events only while subscribed.
+    /// </summary>
+    public IObservable<NotificationResponse<TAction>> Responses =>
+        _service.EventsFor(Tag, CorrelationId)
+            .TakeUntil(_closed)
+            .Select(ToResponse)
+            .Where(r => r is not null)
+            .Select(r => r!);
 
     public async Task<NotificationResponse<TAction>> WaitForResponseAsync(
         TimeSpan? timeout = null,
         CancellationToken cancellationToken = default)
     {
-        if (timeout.HasValue && timeout.Value <= TimeSpan.Zero)
-        {
-            throw new ArgumentOutOfRangeException(nameof(timeout), "Timeout must be greater than zero.");
-        }
-
-        if (_completed)
-        {
-            return new NotificationResponse<TAction>
-            {
-                Outcome = NotificationOutcome.Cancelled,
-                Tag = Tag
-            };
-        }
+        NotificationService.ValidateTimeout(timeout);
 
         var tcs = new TaskCompletionSource<NotificationResponse<TAction>>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        using var subscription = _responses.Subscribe(
+        // Completes immediately with Cancelled when the handle is already closed or the app has stopped.
+        using var subscription = Responses.Subscribe(
             onNext: response => tcs.TrySetResult(response),
             onError: ex => tcs.TrySetException(ex),
             onCompleted: () => tcs.TrySetResult(new NotificationResponse<TAction>
@@ -653,50 +654,62 @@ internal sealed class NotificationHandle<TAction> : INotificationHandle<TAction>
         Dispose();
     }
 
-    public void HandleAction(
-        string wireActionId,
-        string? replyText,
-        INotificationTarget? respondedTarget,
-        string? deviceId,
-        JsonElement rawEventData)
+    public void Dispose()
     {
-        if (!TryResolveActionKey(wireActionId, out var actionKey))
+        if (Interlocked.Exchange(ref _isClosed, 1) != 0)
         {
             return;
         }
 
-        Emit(new NotificationResponse<TAction>
+        _service.ForgetClearOnAppStop(Tag, CorrelationId);
+        _closed.OnNext(Unit.Default);
+        _closed.OnCompleted();
+    }
+
+    private NotificationResponse<TAction>? ToResponse(NotificationEvent e)
+    {
+        if (e.IsCleared)
+        {
+            return string.Equals(e.Tag, Tag, StringComparison.Ordinal)
+                ? new NotificationResponse<TAction>
+                {
+                    Outcome = NotificationOutcome.Cleared,
+                    Tag = Tag,
+                    RespondedTarget = _service.ResolveRespondedTarget(Targets, e.DeviceId),
+                    DeviceId = e.DeviceId,
+                    RawEventData = e.Data
+                }
+                : null;
+        }
+
+        if (string.IsNullOrEmpty(e.ActionId))
+        {
+            return null;
+        }
+
+        // "REPLY" is shared by all single-text-input notifications, so it must also match our tag.
+        // Other wire IDs embed our correlation ID (nd:{correlationId}:{index}) and are unique.
+        if (string.Equals(e.ActionId, NotificationPayloadBuilder.ReplyActionId, StringComparison.Ordinal) &&
+            !string.Equals(e.Tag, Tag, StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        if (!TryResolveActionKey(e.ActionId, out var actionKey))
+        {
+            return null;
+        }
+
+        return new NotificationResponse<TAction>
         {
             Outcome = NotificationOutcome.ActionSelected,
             Action = actionKey,
-            ReplyText = replyText,
+            ReplyText = e.ReplyText,
             Tag = Tag,
-            RespondedTarget = respondedTarget,
-            DeviceId = deviceId,
-            RawEventData = rawEventData.Clone()
-        });
-    }
-
-    public void HandleCleared(INotificationTarget? respondedTarget, string? deviceId, JsonElement rawEventData)
-    {
-        Emit(new NotificationResponse<TAction>
-        {
-            Outcome = NotificationOutcome.Cleared,
-            Tag = Tag,
-            RespondedTarget = respondedTarget,
-            DeviceId = deviceId,
-            RawEventData = rawEventData.Clone()
-        });
-    }
-
-    public void CancelFromSuperseded() => CompleteAndDispose();
-
-    public void CancelFromAppStop() => CompleteAndDispose();
-
-    public void Dispose()
-    {
-        _service.UnregisterPending(this);
-        CompleteAndDispose();
+            RespondedTarget = _service.ResolveRespondedTarget(Targets, e.DeviceId),
+            DeviceId = e.DeviceId,
+            RawEventData = e.Data
+        };
     }
 
     private bool TryResolveActionKey(string wireActionId, out TAction? actionKey)
@@ -715,33 +728,5 @@ internal sealed class NotificationHandle<TAction> : INotificationHandle<TAction>
 
         actionKey = default;
         return false;
-    }
-
-    private void Emit(NotificationResponse<TAction> response)
-    {
-        lock (_stateLock)
-        {
-            if (_completed)
-            {
-                return;
-            }
-
-            _responses.OnNext(response);
-        }
-    }
-
-    private void CompleteAndDispose()
-    {
-        lock (_stateLock)
-        {
-            if (_completed)
-            {
-                return;
-            }
-
-            _completed = true;
-            _responses.OnCompleted();
-            _responses.Dispose();
-        }
     }
 }

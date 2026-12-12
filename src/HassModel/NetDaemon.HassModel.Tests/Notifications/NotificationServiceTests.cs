@@ -1,4 +1,5 @@
 using System.Reactive.Subjects;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -626,5 +627,127 @@ public class NotificationServiceTests
         var appAResponse = await appAAsk;
         appAResponse.Outcome.Should().Be(NotificationOutcome.ActionSelected);
         appAResponse.Action.Should().Be(AlarmAction.KeepArmed);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference SendUnobservedActionable(NotificationService service, INotificationTarget target) =>
+        new(service.SendActionable(target, "Washing machine finished", [NotificationAction.Button(GarageAction.Close, "Done")]));
+
+    [Fact]
+    public void UnobservedHandles_AreNotRetainedByTheService_AndCanBeGarbageCollected()
+    {
+        var (haMock, events, _) = CreateFakeHaContext();
+        using var service = new NotificationService(haMock.Object);
+        var target = service.Target("mobile_app_tomas_iphone");
+
+        var handle = SendUnobservedActionable(service, target);
+
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+
+        handle.IsAlive.Should().BeFalse();
+        events.HasObservers.Should().BeFalse();
+    }
+
+    [Fact]
+    public void HaEvents_AreOnlySubscribedWhileAHandleIsObserved()
+    {
+        var (haMock, events, _) = CreateFakeHaContext();
+        using var service = new NotificationService(haMock.Object);
+        var target = service.Target("mobile_app_tomas_iphone");
+        NotificationActionItem<GarageAction>[] actions = [NotificationAction.Button(GarageAction.Close, "Done")];
+
+        using var first = service.SendActionable(target, "First", actions);
+        using var second = service.SendActionable(target, "Second", actions);
+        events.HasObservers.Should().BeFalse();
+
+        var subscription1 = first.Responses.Subscribe(_ => { });
+        var subscription2 = second.Responses.Subscribe(_ => { });
+        events.HasObservers.Should().BeTrue();
+
+        subscription1.Dispose();
+        events.HasObservers.Should().BeTrue();
+
+        subscription2.Dispose();
+        events.HasObservers.Should().BeFalse();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (string Tag, string ActionId, string CorrelationId) SendAndObserveWithoutKeepingHandle(
+        NotificationService service, INotificationTarget target, List<DispatchedCall> calls, List<NotificationResponse<GarageAction>> received)
+    {
+        service.SendActionable(target, "Laundry done", [NotificationAction.Button(GarageAction.Close, "Done")])
+            .Responses.Subscribe(received.Add);
+        return ExtractNotificationMetadata(calls[^1]);
+    }
+
+    [Fact]
+    public void ObservedHandle_KeepsWorkingAfterCallerDropsTheHandle()
+    {
+        var (haMock, events, calls) = CreateFakeHaContext();
+        using var service = new NotificationService(haMock.Object);
+        var target = service.Target("mobile_app_tomas_iphone");
+        var received = new List<NotificationResponse<GarageAction>>();
+
+        var (tag, actionId, correlationId) = SendAndObserveWithoutKeepingHandle(service, target, calls, received);
+
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+
+        events.OnNext(CreateHaEvent("mobile_app_notification_action", new { action = actionId, tag, nd_correlation_id = correlationId }));
+
+        received.Should().ContainSingle().Which.Action.Should().Be(GarageAction.Close);
+    }
+
+    [Fact]
+    public async Task ClosedHandle_ResponsesCompleteImmediately_AndWaitReturnsCancelled()
+    {
+        var (haMock, events, _) = CreateFakeHaContext();
+        using var service = new NotificationService(haMock.Object);
+        var target = service.Target("mobile_app_tomas_iphone");
+
+        var handle = service.SendActionable(target, "Washing machine finished", [NotificationAction.Button(GarageAction.Close, "Done")]);
+        handle.Clear();
+
+        var completed = false;
+        handle.Responses.Subscribe(_ => { }, () => completed = true);
+        completed.Should().BeTrue();
+
+        (await handle.WaitForResponseAsync()).Outcome.Should().Be(NotificationOutcome.Cancelled);
+        events.HasObservers.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task AskAsync_ResponseEmittedWhileDispatching_IsNotMissed()
+    {
+        var events = new Subject<Event>();
+        var haMock = new Mock<IHaContext>();
+        haMock.SetupGet(h => h.Events).Returns(events);
+
+        // Simulate a response that arrives before CallService returns
+        haMock.Setup(h => h.CallService("notify", It.IsAny<string>(), It.IsAny<ServiceTarget?>(), It.IsAny<object?>()))
+            .Callback<string, string, ServiceTarget?, object?>((_, _, _, data) =>
+            {
+                var payload = (Dictionary<string, object?>)data!;
+                if (Equals(payload["message"], "clear_notification")) return;
+
+                var call = new DispatchedCall("notify", "mobile_app_tomas_iphone", null, payload);
+                var (tag, actionId, correlationId) = ExtractNotificationMetadata(call);
+                events.OnNext(CreateHaEvent("mobile_app_notification_action", new { action = actionId, tag, nd_correlation_id = correlationId }));
+            });
+
+        using var service = new NotificationService(haMock.Object);
+        var target = service.Target("mobile_app_tomas_iphone");
+
+        var response = await service.AskAsync(
+            target,
+            "Close the garage?",
+            [NotificationAction.Button(GarageAction.Close, "Close")],
+            timeout: TimeSpan.FromSeconds(5));
+
+        response.Outcome.Should().Be(NotificationOutcome.ActionSelected);
+        response.Action.Should().Be(GarageAction.Close);
     }
 }
