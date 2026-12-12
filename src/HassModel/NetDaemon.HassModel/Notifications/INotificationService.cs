@@ -1,8 +1,12 @@
 namespace NetDaemon.HassModel.Notifications;
 
 /// <summary>
-/// App-scoped service for sending rich and strongly-typed actionable notifications through Home Assistant.
+/// Service for sending rich and strongly-typed actionable notifications through Home Assistant.
 /// </summary>
+/// <remarks>
+/// The implementation is stateless: it only wraps the app's <see cref="IHaContext"/>. Injecting it is optional; the
+/// extension methods in <see cref="NotificationTargetExtensions"/> behave identically.
+/// </remarks>
 public interface INotificationService
 {
     /// <summary>

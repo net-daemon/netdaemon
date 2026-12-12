@@ -6,8 +6,9 @@ namespace NetDaemon.HassModel.Notifications;
 /// <remarks>
 /// The handle holds its own state and is not retained by NetDaemon: if you drop it without observing it, it is simply
 /// garbage collected. Its observables only listen for Home Assistant events while subscribed, like any other Rx
-/// stream, and they complete when <see cref="Clear"/> or <see cref="IDisposable.Dispose"/> is called, when a new tracked
-/// or actionable notification is sent with the same <see cref="Tag"/>, or when the app stops.
+/// stream, and they complete when <see cref="Clear"/> or <see cref="IDisposable.Dispose"/> is called, or when the app stops.
+/// Sending another notification with the same <see cref="Tag"/> replaces it on the device but does not complete this handle:
+/// events are matched by correlation ID, so this handle simply receives no further events.
 /// </remarks>
 public interface INotificationHandle : IDisposable
 {

@@ -438,17 +438,17 @@ public static class NotificationTargetExtensions
 }
 ```
 
-#### Resolving the scoped `INotificationService` from `IHaContext`
-Just as `AppScopedHaContextProvider` already exposes its app-scoped `HaRegistry` internally without adding members to public `IHaContext`:
+#### A stateless `NotificationService` over `IHaContext`
+`NotificationService` keeps no state between calls: everything it needs comes from the target's `IHaContext` (`CallService`, `Events`, `GetEntityRegistration`, `GetAllEntities`). Therefore:
 
-1. `AppScopedHaContextProvider` implements an internal interface `INotificationServiceProvider` backed by a **lazy** `NotificationService` (created on first notification call, disposed automatically when the app scope disposes).
-2. `NotificationTargetExtensions` resolves `INotificationService` from `target.HaContext`:
-   - If `target.HaContext is INotificationServiceProvider provider` -> returns `provider.NotificationService` (fast path in production and for custom test fakes implementing it).
-   - Otherwise (e.g. a user's existing `Mock<IHaContext>` or `FakeHaContext` in unit tests) -> resolves a cached `NotificationService` via `ConditionalWeakTable<IHaContext, NotificationService>` that runs directly against the mocked `IHaContext.CallService` and `IHaContext.Events`.
-3. `INotificationService` is **also** registered in `AddScopedHaContext()` forwarding to `AppScopedHaContextProvider`'s instance, so apps that prefer injecting `INotificationService` directly share the exact same correlation registry and lifecycle:
+1. `NotificationTargetExtensions` simply wraps `target.HaContext` in a new `NotificationService` per call. There is no lookup, cache, or coupling between `IHaContext` implementations and notifications, and the same code path runs in production and against a `Mock<IHaContext>` / `FakeHaContext` in unit tests.
+2. `INotificationService` is registered in `AddScopedHaContext()` as a transient wrapper around the app's `IHaContext`, for apps that prefer injecting it (e.g. to mock it in tests). It behaves exactly like the extension methods; a registered `TimeProvider` and logger are passed in when available.
 
 ```csharp
-services.AddScoped<INotificationService>(sp => sp.GetRequiredService<AppScopedHaContextProvider>().NotificationService);
+services.AddTransient<INotificationService>(sp => new NotificationService(
+    sp.GetRequiredService<IHaContext>(),
+    sp.GetService<TimeProvider>(),
+    sp.GetService<ILogger<NotificationService>>()));
 ```
 
 ### 4. `INotificationService`, `INotificationHandle<TAction>`, and Supporting Types
@@ -624,7 +624,7 @@ public static class NotificationAction
 ```mermaid
 sequenceDiagram
     participant App as NetDaemon App
-    participant Svc as NotificationService (Scoped, Lazy)
+    participant Svc as NotificationService (stateless)
     participant HA as Home Assistant
     participant PhoneA as Tomas iPhone
     participant PhoneB as Anna Pixel
@@ -645,9 +645,9 @@ sequenceDiagram
 
 #### Wire-Format Details & iOS/Android Compatibility
 1. **Correlation Tag**:
-   - Every actionable and tracked notification is guaranteed to have a `tag`. If `options.Tag` is omitted, the service generates `nd-{shortScopeHash}-{shortGuid}`. Both also carry `nd_correlation_id`, so action and dismissal events from an older notification that used the same tag are ignored.
+   - Every actionable and tracked notification is guaranteed to have a `tag`. If `options.Tag` is omitted, the service generates `nd-{correlationId}`. Both also carry `nd_correlation_id`, so action and dismissal events from an older notification that used the same tag are ignored.
    - A plain `Send` never adds a tag or any other `data` the caller did not ask for (see Decision 5).
-   - If a new actionable or tracked notification is sent with a `tag` that an observed handle already uses, that handle's streams complete (pending waiters get `NotificationOutcome.Cancelled`), mirroring how iOS/Android replace the notification in-place.
+   - Sending a new notification with a `tag` that an older handle uses replaces it on the device but does not complete the older handle (see Decision 7). Avoid reusing an explicit tag while an older `AskAsync` with that tag is still waiting: when it times out, its `AutoClearOnComplete` clear would remove the newer notification. Cancel it first, or use a different tag.
 2. **Action ID Encoding**:
    - Standard button actions are encoded as `nd:{correlationId}:{index}` on the wire, preventing collisions across apps and removing string-length/character restrictions on user action keys.
    - **Text Input actions**:
@@ -667,22 +667,19 @@ sequenceDiagram
 5. **Escape Hatch (`AdditionalData`)**:
    - `NotificationOptions.AdditionalData` (`IDictionary<string, object?>?`) is merged last into the `data` dictionary so users are never blocked by newly added Companion App fields (e.g., `car_ui`, `vibrationPattern`, `ledColor`, `apns_headers`).
 6. **Responder Target Resolution**:
-   - `mobile_app_notification_action` includes `device_id` (and `tag`). When `IHaRegistry` is available, `NotificationService` resolves `device_id` to the matching `INotificationTarget` / device name to populate `RespondedTarget` and avoid redundantly clearing the device that already tapped the button (unless `Sticky == true`).
+   - `mobile_app_notification_action` includes `device_id` (and `tag`). For multi-target notifications, `NotificationService` resolves `device_id` to the matching `INotificationTarget` to populate `RespondedTarget` and avoid redundantly clearing the device that already tapped the button (unless `Sticky == true`). `notify` entities are matched through `IHaContext.GetEntityRegistration(entityId).Device`; legacy `notify.mobile_app_<slug>` targets are matched by the device's name, found through any entity registered on that device (`IHaContext.GetAllEntities()`), which only runs for multi-target responses.
 
 ### 6. App Lifecycle & Zero Overhead
 
-- **Lazy activation**: `AppScopedHaContextProvider` creates `NotificationService` lazily on first access. Apps that never use notifications allocate nothing and create zero event subscriptions.
-- **No handle registry**: The service keeps no references to the handles it returns. Each handle holds its own tag, correlation ID, targets and action map, and its `Responses`/`Cleared` streams filter one shared, ref-counted subscription to `IHaContext.Events`. Consequences:
+- **No state in the service**: `NotificationService` only wraps an `IHaContext`; nothing about notifications is stored in the app scope, in `IHaContext`, or statically. Apps that never use notifications allocate nothing and create zero event subscriptions.
+- **No handle registry**: Each handle holds its own tag, correlation ID, targets and action map, and its `Responses`/`Cleared` streams subscribe to `IHaContext.Events` only while subscribed. Consequences:
   - A handle nobody observes is garbage collected as soon as the caller drops it; sending many tracked or actionable notifications without clearing them does not accumulate state.
-  - `IHaContext.Events` is only subscribed while at least one handle stream is observed (e.g. during an `AskAsync`).
+  - `IHaContext.Events` is only subscribed while a handle stream is observed (e.g. during an `AskAsync`).
   - An observed handle keeps working even if the caller drops the handle variable: the subscription, not the handle, defines the lifetime, as with any Rx stream. Unsubscribe (or `Clear`/`Dispose` the handle) to stop.
-  - Superseding by tag only affects handles that are observed at the moment the new notification is sent; `AskAsync` subscribes before it dispatches, so it never misses a fast response.
+  - `AskAsync` subscribes before it dispatches, so it never misses a fast response.
   - GC-based cleanup (finalizers or weak references to handles) was rejected: a handle that is still being observed could be collected and silently stop delivering responses.
-- **Scoped cleanup (`IAsyncDisposable`)**: When an app is disabled, reloaded, or disposed:
-  - All handle streams complete and the `IHaContext.Events` subscription is disposed.
-  - All pending `AskAsync` tasks are completed cleanly with `NotificationOutcome.Cancelled` (or `OperationCanceledException` when triggered by the caller's `CancellationToken`).
-  - If `options.ClearOnAppStop` is enabled, active notifications are cleared via `clear_notification`. This is the only per-notification state the service keeps: tag, targets and correlation ID (never the handle), removed when the handle is cleared or disposed or the tag is reused.
-- Timeouts use .NET's `TimeProvider` (resolved optionally from DI, defaulting to `TimeProvider.System`), enabling deterministic, instant timeout testing with `FakeTimeProvider`.
+- **App stop**: When an app is disabled, reloaded, or disposed, its app-scoped `IHaContext.Events` stream completes. That completes all handle streams, and pending `AskAsync` tasks return `NotificationOutcome.Cancelled` (or throw `OperationCanceledException` when triggered by the caller's `CancellationToken`). Notifications are **not** cleared on app stop (see Decision 1); an app that wants that implements `IAsyncDisposable` and calls `handle.Clear()` or `target.Clear(tag)` in `DisposeAsync`.
+- Timeouts use .NET's `TimeProvider` (passed from DI when `INotificationService` is injected, otherwise `TimeProvider.System`), enabling deterministic, instant timeout testing with `FakeTimeProvider`.
 
 ### 7. Backwards Compatibility
 
@@ -733,8 +730,8 @@ Apps can be tested cleanly at **either** level:
 Internal tests in `NetDaemon.HassModel.Tests` will verify:
 - Both `INotifyEntityCore` (`notify.send_message` with and without `data`) and `NotificationTarget` (`notify.<service>`) dispatch paths.
 - Wire payload serialization for iOS/Android (buttons, single/multiple text inputs, URI, camera entity, critical alerts, `AdditionalData` merge).
-- Correlation across concurrent prompts, duplicate `tag` superseding, `mobile_app_notification_cleared`, timeout via `FakeTimeProvider`, multi-target `clear_notification`, mixed entity + legacy service broadcasts, and scoped app disposal cleanup.
-- `SendTracked`: generated vs explicit tags, `Update` keeping tag and correlation ID, `Cleared` emitting only for matching correlation IDs, same-tag superseding of tracked and actionable handles, multi-target dispatch and clear, and `ClearOnAppStop`.
+- Correlation across concurrent prompts, reused tags (each handle only receives events with its own correlation ID), `mobile_app_notification_cleared`, timeout via `FakeTimeProvider`, multi-target `clear_notification` and responder resolution through `IHaContext`, mixed entity + legacy service broadcasts, and app stop (completing `IHaContext.Events`).
+- `SendTracked`: generated vs explicit tags, `Update` keeping tag and correlation ID, `Cleared` emitting only for matching correlation IDs, reused tags, and multi-target dispatch and clear.
 - Handle lifetime: unobserved handles are garbage collected, `IHaContext.Events` is only subscribed while a handle is observed, observed handles keep working after the caller drops them, closed handles complete immediately, and `AskAsync` catches responses emitted during dispatch.
 - `NotificationTargetsGenerator` output (prefix stripping, collision handling, `AddHomeAssistantGenerated` registration) and `NotifyEntity` implementing `INotifyEntityCore`.
 
@@ -786,9 +783,10 @@ Internal tests in `NetDaemon.HassModel.Tests` will verify:
 
 ## Decisions Made on Open Questions
 
-1. **Default `ClearOnAppStop` behavior:** Defaults to `false` so quick app reloads do not unexpectedly clear unread notifications; apps can opt in via `ClearOnAppStop = true`.
+1. **No automatic clearing on app stop (`ClearOnAppStop` removed):** An earlier version offered an opt-in `ClearOnAppStop` option. It was removed: apps also stop on deploys, configuration reloads and Home Assistant reconnects, which would remove notifications the user has not read yet; it is not reliable (a crash or killed process clears nothing); and it was the main reason the service needed per-app state. Apps that want it implement `IAsyncDisposable` and clear their own notifications in `DisposeAsync`, which is explicit and visible.
 2. **Built-in `YesNo` convenience overload:** Included as `AskConfirmationAsync(...) -> Task<bool?>` on both `INotificationService` and `NotificationTargetExtensions` (single and multi-target), returning `true` for confirm, `false` for cancel, and `null` for cleared/timed-out/cancelled.
 3. **Empty `NotificationTargets` generation:** Always generated (with `MobileApps => []` when no legacy `notify.*` services exist) so `AddHomeAssistantGenerated()` stays predictable.
 4. **Handling responses after NetDaemon restart:** Deferred to a future follow-up ADR (`OnAction(string actionId)` stateless registration).
 5. **Handles for non-actionable notifications: `SendTracked` instead of `Send` returning a handle.** A handle is only useful when the notification has a tag. Making `Send` return a handle would mean generating a tag when the caller gave none, which adds a `data` payload to every plain `Send`. That breaks the guarantee that `Send` works on every target: `notify.send_message` on `notify` entities accepts only `message` and `title`, and non-Companion-App legacy services (telegram, smtp, …) interpret `data` in their own way. Alternatives were considered and rejected: generating tags only for `mobile_app_*` targets (behaviour depends on target type) and a nullable `Tag` whose `Clear()` throws (fails at runtime). So `Send` stays fire-and-forget (`void`, payload exactly as requested) and `SendTracked` always tags and returns an `INotificationHandle`; the return type tells the caller which contract they get. `SendActionable` was not reused because a notification without buttons is not actionable.
 6. **Handles are interfaces, not classes.** `INotificationService` is an interface so it can be mocked, decorated, or reimplemented. Its return types must therefore be creatable outside NetDaemon too: a sealed handle class with an internal constructor would make `SendTracked`/`SendActionable` impossible to implement in a mock, fake, or decorator. Data types stay records (`NotificationResponse<TAction>`, `NotificationCleared`, `NotificationOptions`) because they carry no behaviour and can be constructed directly. Rule of thumb for this namespace: interfaces for things with several implementations (`INotificationTarget`), injected services (`INotificationService`), and behavioural types those services return (the handles); records for data.
+7. **Stateless service, no same-tag superseding.** An earlier version kept per-app state in the service: a registry of handles, a `ClearOnAppStop` list, and a signal that completed older handles when a notification with the same tag was sent. Reaching that per-app service from the extension methods required `AppScopedHaContextProvider` to expose it through an internal interface, plus a static `ConditionalWeakTable` fallback for other `IHaContext` implementations (mocks). That made object lifetimes hard to follow and coupled `IHaContext` to notifications. Without `ClearOnAppStop` (Decision 1), superseding was the only remaining reason for state, and it only matters when an app reuses an explicit tag while an older `AskAsync` with that tag is still waiting (generated tags never collide, and superseding never worked across apps anyway). Correlation IDs already keep events of the older and newer notification apart, so the service was made stateless and that narrow case is documented instead: cancel the older `AskAsync` or use a different tag.
