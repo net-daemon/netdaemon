@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Reactive;
 
 namespace NetDaemon.HassModel.Notifications.Internal;
@@ -16,66 +15,35 @@ internal sealed record NotificationEvent(
     JsonElement Data);
 
 /// <summary>
-/// App-scoped notification service.
+/// Stateless notification service: a thin layer over an <see cref="IHaContext"/>.
 /// </summary>
 /// <remarks>
-/// The service holds no references to the handles it returns. Each handle carries its own tag, correlation ID and
-/// targets, and filters the shared Home Assistant event stream only while something subscribes to it
-/// (<see cref="INotificationHandle.Cleared"/>, <see cref="INotificationHandle{TAction}.Responses"/>, or
-/// <see cref="INotificationHandle{TAction}.WaitForResponseAsync"/>). A handle nobody observes can be garbage collected
-/// as soon as the caller drops it, and the service subscribes to Home Assistant events only while at least one handle
-/// is observed. The only per-notification state is the small <c>ClearOnAppStop</c> list, which holds tags and targets
-/// (never handles) for notifications that explicitly asked to be cleared when the app stops.
+/// The service keeps no state between calls and holds no references to the handles it returns, so any number of
+/// instances can be created for the same <see cref="IHaContext"/> (the extension methods create one per call). Each
+/// handle carries its own tag, correlation ID and targets, and listens to <see cref="IHaContext.Events"/> only while
+/// something subscribes to it. When an app stops, its app-scoped <see cref="IHaContext.Events"/> stream completes, which
+/// completes all handle streams and makes pending waits return <see cref="NotificationOutcome.Cancelled"/>.
 /// </remarks>
-internal sealed class NotificationService : INotificationService, IAsyncDisposable, IDisposable
+internal sealed class NotificationService : INotificationService
 {
     private const string ActionEventType = "mobile_app_notification_action";
     private const string ClearedEventType = "mobile_app_notification_cleared";
 
     private readonly IHaContext _haContext;
-    private readonly IHaRegistry? _haRegistry;
     private readonly TimeProvider _timeProvider;
     private readonly ILogger? _logger;
-    private readonly string _scopePrefix = Guid.NewGuid().ToString("N")[..6];
-
-    // Shared, ref-counted subscription to the Home Assistant notification events.
-    private readonly IObservable<NotificationEvent> _events;
-
-    // Emits (tag, correlationId) for every tracked or actionable notification sent, so observed handles with the
-    // same tag but an older correlation ID complete (the phone replaced their notification).
-    private readonly ISubject<(string Tag, string CorrelationId)> _sent = Subject.Synchronize(new Subject<(string Tag, string CorrelationId)>());
-
-    // Completes when the app stops; late subscribers complete immediately.
-    [SuppressMessage("Usage", "CA2213:Disposable fields should be disposed", Justification = "Must stay usable after completion so late subscribers complete instead of throwing ObjectDisposedException.")]
-    private readonly AsyncSubject<Unit> _stopped = new();
-
-    private readonly ConcurrentDictionary<string, ClearOnAppStopEntry> _clearOnAppStop = new(StringComparer.Ordinal);
-    private int _disposed;
-
-    private sealed record ClearOnAppStopEntry(IReadOnlyList<INotificationTarget> Targets, string CorrelationId);
 
     public NotificationService(
         IHaContext haContext,
-        IHaRegistry? haRegistry = null,
         TimeProvider? timeProvider = null,
         ILogger<NotificationService>? logger = null)
     {
         ArgumentNullException.ThrowIfNull(haContext);
 
         _haContext = haContext;
-        _haRegistry = haRegistry;
         _timeProvider = timeProvider ?? TimeProvider.System;
         _logger = logger;
-
-        _events = Observable.Defer(() => _haContext.Events)
-            .Select(TryParseEvent)
-            .Where(e => e is not null)
-            .Select(e => e!)
-            .Publish()
-            .RefCount();
     }
-
-    private bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
     public NotificationTarget Target(string serviceName, string? displayName = null)
     {
@@ -169,7 +137,6 @@ internal sealed class NotificationService : INotificationService, IAsyncDisposab
 
         // Start listening before dispatching, so a response can never arrive before we observe it.
         var responseTask = handle.WaitForResponseAsync(timeout, cancellationToken);
-        Announce(handle, options);
         Dispatch(targetList, message, title, data);
 
         var response = await responseTask.ConfigureAwait(false);
@@ -271,16 +238,14 @@ internal sealed class NotificationService : INotificationService, IAsyncDisposab
     }
 
     /// <summary>
-    /// Notification events that belong to the given handle's tag and correlation ID, until a newer notification
-    /// with the same tag is sent or the app stops.
+    /// Notification events whose correlation ID matches the given handle. Subscribes to
+    /// <see cref="IHaContext.Events"/> per subscriber, and completes when that stream completes (app stop).
     /// </summary>
     internal IObservable<NotificationEvent> EventsFor(NotificationHandleBase handle) =>
-        _events
-            .Where(e => CorrelationMatches(e.CorrelationId, handle.CorrelationId))
-            .TakeUntil(_sent.Where(s =>
-                string.Equals(s.Tag, handle.Tag, StringComparison.Ordinal) &&
-                !string.Equals(s.CorrelationId, handle.CorrelationId, StringComparison.Ordinal)))
-            .TakeUntil(_stopped);
+        Observable.Defer(() => _haContext.Events)
+            .Select(TryParseEvent)
+            .Where(e => e is not null && CorrelationMatches(e.CorrelationId, handle.CorrelationId))
+            .Select(e => e!);
 
     internal void UpdateNotification(
         NotificationHandleBase handle,
@@ -288,7 +253,6 @@ internal sealed class NotificationService : INotificationService, IAsyncDisposab
         string? title,
         NotificationOptions? options)
     {
-        ObjectDisposedException.ThrowIf(IsDisposed, this);
         ArgumentException.ThrowIfNullOrEmpty(message);
 
         var updatedOptions = options is null
@@ -299,18 +263,9 @@ internal sealed class NotificationService : INotificationService, IAsyncDisposab
     }
 
     /// <summary>
-    /// Forgets the <c>ClearOnAppStop</c> request of a handle that was cleared or disposed, unless a newer
-    /// notification with the same tag has replaced it.
+    /// Resolves which of the targets a responding device (<c>device_id</c> from the event) corresponds to,
+    /// using the entity registrations available from <see cref="IHaContext"/>.
     /// </summary>
-    internal void ForgetClearOnAppStop(string tag, string correlationId)
-    {
-        if (_clearOnAppStop.TryGetValue(tag, out var entry) &&
-            string.Equals(entry.CorrelationId, correlationId, StringComparison.Ordinal))
-        {
-            _clearOnAppStop.TryRemove(new KeyValuePair<string, ClearOnAppStopEntry>(tag, entry));
-        }
-    }
-
     internal INotificationTarget? ResolveRespondedTarget(IReadOnlyList<INotificationTarget> targets, string? deviceId)
     {
         if (targets.Count == 1)
@@ -318,43 +273,34 @@ internal sealed class NotificationService : INotificationService, IAsyncDisposab
             return targets[0];
         }
 
-        if (string.IsNullOrEmpty(deviceId) || _haRegistry is null)
+        if (string.IsNullOrEmpty(deviceId))
         {
             return null;
         }
 
-        var device = _haRegistry.GetDevice(deviceId);
-        if (device is null)
+        // notify.* entities registered on the responding device.
+        var entityMatch = targets.FirstOrDefault(t =>
+            string.Equals(_haContext.GetEntityRegistration(t.TargetId)?.Device?.Id, deviceId, StringComparison.Ordinal));
+        if (entityMatch is not null)
+        {
+            return entityMatch;
+        }
+
+        // Legacy notify.mobile_app_<slug> targets: look up the device name through any entity registered on it.
+        // Only needed for multi-target notifications that include legacy targets, so the scan is rare.
+        var device = _haContext.GetAllEntities()?
+            .Select(e => e.Registration?.Device)
+            .FirstOrDefault(d => string.Equals(d?.Id, deviceId, StringComparison.Ordinal));
+
+        var deviceName = device?.NameByUser ?? device?.Name;
+        if (string.IsNullOrWhiteSpace(deviceName))
         {
             return null;
         }
 
-        // First match notify.* entities directly linked to this device.
-        foreach (var entity in device.Entities)
-        {
-            var entityMatch = targets.FirstOrDefault(t =>
-                string.Equals(t.TargetId, entity.EntityId, StringComparison.OrdinalIgnoreCase));
-            if (entityMatch is not null)
-            {
-                return entityMatch;
-            }
-        }
-
-        // Fallback: match legacy notify.mobile_app_<slug> targets by normalized device name.
-        var deviceName = device.NameByUser ?? device.Name;
-        if (!string.IsNullOrWhiteSpace(deviceName))
-        {
-            var slug = NormalizeSlug(deviceName);
-            var expectedTargetId = $"notify.mobile_app_{slug}";
-            var slugMatch = targets.FirstOrDefault(t =>
-                string.Equals(t.TargetId, expectedTargetId, StringComparison.OrdinalIgnoreCase));
-            if (slugMatch is not null)
-            {
-                return slugMatch;
-            }
-        }
-
-        return null;
+        var expectedTargetId = $"notify.mobile_app_{NormalizeSlug(deviceName)}";
+        return targets.FirstOrDefault(t =>
+            string.Equals(t.TargetId, expectedTargetId, StringComparison.OrdinalIgnoreCase));
     }
 
     private TrackedNotificationHandle SendTrackedCore(
@@ -363,7 +309,6 @@ internal sealed class NotificationService : INotificationService, IAsyncDisposab
         string? title,
         NotificationOptions? options)
     {
-        ObjectDisposedException.ThrowIf(IsDisposed, this);
         ArgumentException.ThrowIfNullOrEmpty(message);
 
         var correlationId = NewCorrelationId();
@@ -371,7 +316,6 @@ internal sealed class NotificationService : INotificationService, IAsyncDisposab
         var data = NotificationPayloadBuilder.BuildTrackedData(resolvedTag, correlationId, options);
 
         var handle = new TrackedNotificationHandle(this, resolvedTag, correlationId, targets);
-        Announce(handle, options);
         Dispatch(targets, message, title, data);
         return handle;
     }
@@ -384,7 +328,6 @@ internal sealed class NotificationService : INotificationService, IAsyncDisposab
         NotificationOptions? options)
     {
         var handle = CreateActionable(targets, message, actions, options, out var data);
-        Announce(handle, options);
         Dispatch(targets, message, title, data);
         return handle;
     }
@@ -396,7 +339,6 @@ internal sealed class NotificationService : INotificationService, IAsyncDisposab
         NotificationOptions? options,
         out Dictionary<string, object?> data)
     {
-        ObjectDisposedException.ThrowIf(IsDisposed, this);
         ArgumentException.ThrowIfNullOrEmpty(message);
 
         var correlationId = NewCorrelationId();
@@ -405,25 +347,6 @@ internal sealed class NotificationService : INotificationService, IAsyncDisposab
 
         data = built.Data;
         return new NotificationHandle<TAction>(this, resolvedTag, correlationId, targets, actions, built, _timeProvider);
-    }
-
-    /// <summary>
-    /// Records that a tracked or actionable notification is about to be sent: completes observed handles that it
-    /// replaces on the device, and remembers or forgets its tag for <c>ClearOnAppStop</c>.
-    /// </summary>
-    private void Announce(NotificationHandleBase handle, NotificationOptions? options)
-    {
-        _sent.OnNext((handle.Tag, handle.CorrelationId));
-
-        if (options?.ClearOnAppStop ?? false)
-        {
-            _clearOnAppStop[handle.Tag] = new ClearOnAppStopEntry(handle.Targets, handle.CorrelationId);
-        }
-        else
-        {
-            // The notification that asked to be cleared on stop (if any) was just replaced on the device.
-            _clearOnAppStop.TryRemove(handle.Tag, out _);
-        }
     }
 
     private static void Dispatch(
@@ -438,11 +361,11 @@ internal sealed class NotificationService : INotificationService, IAsyncDisposab
         }
     }
 
-    private static string NewCorrelationId() => Guid.NewGuid().ToString("N")[..8];
+    private static string NewCorrelationId() => Guid.NewGuid().ToString("N")[..12];
 
-    private string ResolveTag(NotificationOptions? options, string correlationId) =>
+    private static string ResolveTag(NotificationOptions? options, string correlationId) =>
         string.IsNullOrWhiteSpace(options?.Tag)
-            ? $"nd-{_scopePrefix}-{correlationId}"
+            ? $"nd-{correlationId}"
             : options.Tag;
 
     private static NotificationEvent? TryParseEvent(Event haEvent)
@@ -554,38 +477,6 @@ internal sealed class NotificationService : INotificationService, IAsyncDisposab
 
         return new string(chars, 0, length);
     }
-
-    public ValueTask DisposeAsync()
-    {
-        Dispose();
-        return ValueTask.CompletedTask;
-    }
-
-    public void Dispose()
-    {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
-        {
-            return;
-        }
-
-        foreach (var (tag, entry) in _clearOnAppStop.ToArray())
-        {
-            try
-            {
-                Clear(entry.Targets, tag);
-            }
-            catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
-            {
-                _logger?.LogDebug(ex, "Skipped clearing notification '{Tag}' during app shutdown because context is no longer active.", tag);
-            }
-        }
-
-        _clearOnAppStop.Clear();
-
-        // Completes every observed handle stream; pending waiters return NotificationOutcome.Cancelled.
-        _stopped.OnNext(Unit.Default);
-        _stopped.OnCompleted();
-    }
 }
 
 /// <summary>
@@ -618,8 +509,7 @@ internal abstract class NotificationHandleBase : INotificationHandle
     public IReadOnlyList<INotificationTarget> Targets { get; }
 
     /// <summary>
-    /// Notification events for this handle, until it is cleared or disposed, superseded by a newer notification
-    /// with the same tag, or the app stops.
+    /// Notification events for this handle, until it is cleared or disposed, or the app stops.
     /// </summary>
     protected IObservable<NotificationEvent> Events => Service.EventsFor(this).TakeUntil(_closed);
 
@@ -657,7 +547,6 @@ internal abstract class NotificationHandleBase : INotificationHandle
             return;
         }
 
-        Service.ForgetClearOnAppStop(Tag, CorrelationId);
         _closed.OnNext(Unit.Default);
         _closed.OnCompleted();
     }

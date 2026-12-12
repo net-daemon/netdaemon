@@ -76,12 +76,6 @@ public sealed record NotificationOptions
     public bool AutoClearOnComplete { get; init; } = true;
 
     /// <summary>
-    /// When <c>true</c>, automatically clears pending notifications sent by this app when the app stops or is reloaded.
-    /// Defaults to <c>false</c>.
-    /// </summary>
-    public bool ClearOnAppStop { get; init; }
-
-    /// <summary>
     /// Optional dictionary of additional platform-specific fields merged into the notification <c>data</c> payload.
     /// </summary>
     public IDictionary<string, object?>? AdditionalData { get; init; }

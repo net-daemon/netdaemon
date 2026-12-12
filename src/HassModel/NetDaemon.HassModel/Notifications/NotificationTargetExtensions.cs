@@ -6,8 +6,13 @@ namespace NetDaemon.HassModel.Notifications;
 /// Fluent extension methods for sending and interacting with notifications on <see cref="INotificationTarget"/> instances
 /// (including both modern Home Assistant <c>notify.*</c> entities and legacy <c>notify.*</c> service targets).
 /// </summary>
+/// <remarks>
+/// The notification service is stateless, so each call simply wraps the target's <see cref="INotificationTarget.HaContext"/>.
+/// </remarks>
 public static class NotificationTargetExtensions
 {
+    private static NotificationService Service(IHaContext haContext) => new(haContext);
+
     /// <summary>
     /// Sends a notification to this target.
     /// </summary>
@@ -18,7 +23,7 @@ public static class NotificationTargetExtensions
         NotificationOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(target);
-        NotificationServiceResolver.Resolve(target.HaContext).Send(target, message, title, options);
+        Service(target.HaContext).Send(target, message, title, options);
     }
 
     /// <summary>
@@ -33,7 +38,7 @@ public static class NotificationTargetExtensions
         var targetList = MaterializeTargets(targets);
         if (targetList.Count == 0) return;
 
-        NotificationServiceResolver.Resolve(targetList[0].HaContext).Send(targetList, message, title, options);
+        Service(targetList[0].HaContext).Send(targetList, message, title, options);
     }
 
     /// <summary>
@@ -47,7 +52,7 @@ public static class NotificationTargetExtensions
         NotificationOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(target);
-        return NotificationServiceResolver.Resolve(target.HaContext).SendTracked(target, message, title, options);
+        return Service(target.HaContext).SendTracked(target, message, title, options);
     }
 
     /// <summary>
@@ -61,7 +66,7 @@ public static class NotificationTargetExtensions
         NotificationOptions? options = null)
     {
         var targetList = MaterializeNonEmptyTargets(targets);
-        return NotificationServiceResolver.Resolve(targetList[0].HaContext).SendTracked(targetList, message, title, options);
+        return Service(targetList[0].HaContext).SendTracked(targetList, message, title, options);
     }
 
     /// <summary>
@@ -77,7 +82,7 @@ public static class NotificationTargetExtensions
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(target);
-        return NotificationServiceResolver.Resolve(target.HaContext)
+        return Service(target.HaContext)
             .AskAsync(target, message, actions, title, options, timeout, cancellationToken);
     }
 
@@ -94,7 +99,7 @@ public static class NotificationTargetExtensions
         CancellationToken cancellationToken = default)
     {
         var targetList = MaterializeNonEmptyTargets(targets);
-        return NotificationServiceResolver.Resolve(targetList[0].HaContext)
+        return Service(targetList[0].HaContext)
             .AskAsync(targetList, message, actions, title, options, timeout, cancellationToken);
     }
 
@@ -113,7 +118,7 @@ public static class NotificationTargetExtensions
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(target);
-        return NotificationServiceResolver.Resolve(target.HaContext)
+        return Service(target.HaContext)
             .AskConfirmationAsync(target, message, title, confirmTitle, cancelTitle, options, timeout, cancellationToken);
     }
 
@@ -132,7 +137,7 @@ public static class NotificationTargetExtensions
         CancellationToken cancellationToken = default)
     {
         var targetList = MaterializeNonEmptyTargets(targets);
-        return NotificationServiceResolver.Resolve(targetList[0].HaContext)
+        return Service(targetList[0].HaContext)
             .AskConfirmationAsync(targetList, message, title, confirmTitle, cancelTitle, options, timeout, cancellationToken);
     }
 
@@ -147,7 +152,7 @@ public static class NotificationTargetExtensions
         NotificationOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(target);
-        return NotificationServiceResolver.Resolve(target.HaContext)
+        return Service(target.HaContext)
             .SendActionable(target, message, actions, title, options);
     }
 
@@ -162,7 +167,7 @@ public static class NotificationTargetExtensions
         NotificationOptions? options = null)
     {
         var targetList = MaterializeNonEmptyTargets(targets);
-        return NotificationServiceResolver.Resolve(targetList[0].HaContext)
+        return Service(targetList[0].HaContext)
             .SendActionable(targetList, message, actions, title, options);
     }
 
@@ -172,7 +177,7 @@ public static class NotificationTargetExtensions
     public static void Clear(this INotificationTarget target, string tag)
     {
         ArgumentNullException.ThrowIfNull(target);
-        NotificationServiceResolver.Resolve(target.HaContext).Clear(target, tag);
+        Service(target.HaContext).Clear(target, tag);
     }
 
     /// <summary>
@@ -183,7 +188,7 @@ public static class NotificationTargetExtensions
         var targetList = MaterializeTargets(targets);
         if (targetList.Count == 0) return;
 
-        NotificationServiceResolver.Resolve(targetList[0].HaContext).Clear(targetList, tag);
+        Service(targetList[0].HaContext).Clear(targetList, tag);
     }
 
     private static List<INotificationTarget> MaterializeTargets(IEnumerable<INotificationTarget> targets)
