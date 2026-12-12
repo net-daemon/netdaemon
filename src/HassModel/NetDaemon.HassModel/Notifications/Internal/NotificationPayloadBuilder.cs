@@ -68,6 +68,21 @@ internal static class NotificationPayloadBuilder
         return data.Count == 0 ? null : data;
     }
 
+    /// <summary>
+    /// Builds the <c>data</c> payload for a tracked (non-actionable) notification: the options plus the resolved tag
+    /// and correlation ID, so dismissal events can be matched to this specific notification.
+    /// </summary>
+    public static Dictionary<string, object?> BuildTrackedData(
+        string resolvedTag,
+        string correlationId,
+        NotificationOptions? options)
+    {
+        var data = new Dictionary<string, object?>(StringComparer.Ordinal);
+        ApplyOptions(data, options, resolvedTag);
+        data[CorrelationIdField] = correlationId;
+        return data;
+    }
+
     public static BuiltActionablePayload<TAction> BuildActionableData<TAction>(
         string resolvedTag,
         string correlationId,

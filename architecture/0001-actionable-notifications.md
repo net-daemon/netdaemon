@@ -1,7 +1,7 @@
 # ADR-0001: Strongly-Typed Actionable Notifications
 
 - **Status:** Implemented
-- **Date:** 2026-12-09 (Updated 2026-12-10)
+- **Date:** 2026-12-09 (Updated 2026-12-12: added `SendTracked` and the non-generic `INotificationHandle`)
 - **Authors:** NetDaemon Architecture Proposal
 - **Target Version:** NetDaemon V7+ (.NET 11 / C# 14)
 
@@ -30,6 +30,7 @@ Because actionable notifications require **zero third-party NuGet dependencies**
 - **Zero extra NuGet setup**: Ship directly in `NetDaemon.HassModel` and register automatically in `AddScopedHaContext()`, just like `ITriggerManager`.
 - **100% backwards compatibility**: Existing apps, `Services.Notify.*` calls, `IHaContext` mocks, and unit tests must continue working without breaking changes.
 - **Idiomatic `async/await` and reactive (`IObservable`) consumption**: Support simple request/response questions (`AskAsync`) as well as long-lived interactive handles (`SendActionable`) for Rx pipelines and in-place notification updates.
+- **Clearable non-actionable notifications**: Let apps send a plain (button-less) notification and get a handle back (`SendTracked`) to update or clear it later, or to detect when the user dismissed it, without inventing and tracking tags by hand.
 - **Automatic correlation & lifecycle management**: Automatically manage unique `tag` and action IDs, correlate action/clear events, handle timeouts, and clean up subscriptions when an app is disabled or disposed.
 - **Multi-device coordination**: Send one actionable prompt to multiple targets (even mixing `notify` entities and legacy `notify.mobile_app_*` services) and automatically clear it on remaining devices once any recipient responds (or timeout expires).
 - **Cross-platform ergonomics**: Abstract iOS and Android Companion App payload differences cleanly while still offering an escape hatch (`AdditionalData`) for advanced platform-specific options.
@@ -295,7 +296,28 @@ _entities.BinarySensor.WasherDoor
     .Subscribe(_ => handle.Clear());
 ```
 
-#### Example E: Custom user groups via `partial class NotificationTargets`
+#### Example E: Tracked (non-actionable) notifications (`SendTracked`)
+
+`SendTracked` sends a plain notification (no buttons) and returns an `INotificationHandle` to update or clear it later.
+The notification always carries a tag: `options.Tag` when supplied, otherwise a generated `nd-…` tag.
+
+```csharp
+var handle = _targets.TomasIphone.SendTracked(
+    title: "Heads up",
+    message: "The garage door is still open",
+    options: new NotificationOptions { Tag = "garage_door_open", Channel = "garage" });
+
+// Detect the user swiping the notification away
+handle.Cleared.Subscribe(c => _logger.LogDebug("Garage notification dismissed on {Target}", c.RespondedTarget?.DisplayName));
+
+// Later: replace it in place, or remove it
+handle.Update("The garage door is closed");
+handle.Clear();
+```
+
+A fixed `Tag` remains the right choice when a notification must also be cleared after an app restart (the handle only lives in memory): `_targets.TomasIphone.Clear("garage_door_open")` works without a handle.
+
+#### Example F: Custom user groups via `partial class NotificationTargets`
 
 ```csharp
 public sealed partial class NotificationTargets
@@ -312,7 +334,7 @@ public sealed partial class NotificationTargets
 
 | Package | Additions | Rationale |
 | --- | --- | --- |
-| `NetDaemon.HassModel` | `INotifyEntityCore` in `NetDaemon.HassModel.Entities` (`CoreInterfaces.cs`), plus new sub-namespace `NetDaemon.HassModel.Notifications` containing `INotificationTarget`, `NotificationTarget`, `NotificationTargetExtensions`, `INotificationService`, `INotificationHandle<TAction>`, `NotificationAction`, `NotificationOptions`, `NotificationResponse<TAction>`, `NotificationOutcome`, and internal `NotificationService`. | Zero external NuGet dependencies; mirrors `ITriggerManager` and `IHaRegistry`; unifies modern `notify` entities and legacy `notify.*` services under one API without extra package installation or version drift. |
+| `NetDaemon.HassModel` | `INotifyEntityCore` in `NetDaemon.HassModel.Entities` (`CoreInterfaces.cs`), plus new sub-namespace `NetDaemon.HassModel.Notifications` containing `INotificationTarget`, `NotificationTarget`, `NotificationTargetExtensions`, `INotificationService`, `INotificationHandle`, `INotificationHandle<TAction>`, `NotificationAction`, `NotificationOptions`, `NotificationResponse<TAction>`, `NotificationCleared`, `NotificationOutcome`, and internal `NotificationService`. | Zero external NuGet dependencies; mirrors `ITriggerManager` and `IHaRegistry`; unifies modern `notify` entities and legacy `notify.*` services under one API without extra package installation or version drift. |
 | `NetDaemon.HassModel.CodeGenerator` | `NotificationTargetsGenerator` + registration in `HelpersGenerator`. (`NotifyEntity` automatically picks up `INotifyEntityCore` via existing `EntityDomainMetadata`.) | Generates `NotificationTargets` from legacy `notify.*` service metadata while `EntitiesGenerator` automatically emits `NotifyEntity : ..., INotifyEntityCore`. |
 
 ### 2. Unified `INotificationTarget` Abstraction
@@ -400,6 +422,7 @@ public static class NotificationTargetExtensions
 {
     // Single target
     public static void Send(this INotificationTarget target, string message, string? title = null, NotificationOptions? options = null);
+    public static INotificationHandle SendTracked(this INotificationTarget target, string message, string? title = null, NotificationOptions? options = null);
     public static Task<NotificationResponse<TAction>> AskAsync<TAction>(this INotificationTarget target, string message, IReadOnlyList<NotificationActionItem<TAction>> actions, string? title = null, NotificationOptions? options = null, TimeSpan? timeout = null, CancellationToken cancellationToken = default);
     public static Task<bool?> AskConfirmationAsync(this INotificationTarget target, string message, string? title = null, string confirmTitle = "Yes", string cancelTitle = "No", NotificationOptions? options = null, TimeSpan? timeout = null, CancellationToken cancellationToken = default);
     public static INotificationHandle<TAction> SendActionable<TAction>(this INotificationTarget target, string message, IReadOnlyList<NotificationActionItem<TAction>> actions, string? title = null, NotificationOptions? options = null);
@@ -407,6 +430,7 @@ public static class NotificationTargetExtensions
 
     // Multiple targets
     public static void Send(this IEnumerable<INotificationTarget> targets, string message, string? title = null, NotificationOptions? options = null);
+    public static INotificationHandle SendTracked(this IEnumerable<INotificationTarget> targets, string message, string? title = null, NotificationOptions? options = null);
     public static Task<NotificationResponse<TAction>> AskAsync<TAction>(this IEnumerable<INotificationTarget> targets, string message, IReadOnlyList<NotificationActionItem<TAction>> actions, string? title = null, NotificationOptions? options = null, TimeSpan? timeout = null, CancellationToken cancellationToken = default);
     public static Task<bool?> AskConfirmationAsync(this IEnumerable<INotificationTarget> targets, string message, string? title = null, string confirmTitle = "Yes", string cancelTitle = "No", NotificationOptions? options = null, TimeSpan? timeout = null, CancellationToken cancellationToken = default);
     public static INotificationHandle<TAction> SendActionable<TAction>(this IEnumerable<INotificationTarget> targets, string message, IReadOnlyList<NotificationActionItem<TAction>> actions, string? title = null, NotificationOptions? options = null);
@@ -438,6 +462,9 @@ public interface INotificationService
 
     void Send(INotificationTarget target, string message, string? title = null, NotificationOptions? options = null);
     void Send(IEnumerable<INotificationTarget> targets, string message, string? title = null, NotificationOptions? options = null);
+
+    INotificationHandle SendTracked(INotificationTarget target, string message, string? title = null, NotificationOptions? options = null);
+    INotificationHandle SendTracked(IEnumerable<INotificationTarget> targets, string message, string? title = null, NotificationOptions? options = null);
 
     Task<NotificationResponse<TAction>> AskAsync<TAction>(
         INotificationTarget target,
@@ -495,18 +522,25 @@ public interface INotificationService
     void Clear(IEnumerable<INotificationTarget> targets, string tag);
 }
 
-public interface INotificationHandle<TAction> : IDisposable
+// Returned by SendTracked; base of the actionable handle.
+public interface INotificationHandle : IDisposable
 {
     string Tag { get; }
     IReadOnlyList<INotificationTarget> Targets { get; }
+    IObservable<NotificationCleared> Cleared { get; }
+
+    void Update(string message, string? title = null, NotificationOptions? options = null);
+    void Clear();
+}
+
+// Returned by SendActionable.
+public interface INotificationHandle<TAction> : INotificationHandle
+{
     IObservable<NotificationResponse<TAction>> Responses { get; }
 
     Task<NotificationResponse<TAction>> WaitForResponseAsync(
         TimeSpan? timeout = null,
         CancellationToken cancellationToken = default);
-
-    void Update(string message, string? title = null, NotificationOptions? options = null);
-    void Clear();
 }
 ```
 
@@ -526,6 +560,14 @@ public sealed record NotificationResponse<TAction>
     public required NotificationOutcome Outcome { get; init; }
     public TAction? Action { get; init; }
     public string? ReplyText { get; init; }
+    public string Tag { get; init; } = string.Empty;
+    public INotificationTarget? RespondedTarget { get; init; }
+    public string? DeviceId { get; init; }
+    public JsonElement? RawEventData { get; init; }
+}
+
+public sealed record NotificationCleared
+{
     public string Tag { get; init; } = string.Empty;
     public INotificationTarget? RespondedTarget { get; init; }
     public string? DeviceId { get; init; }
@@ -603,8 +645,9 @@ sequenceDiagram
 
 #### Wire-Format Details & iOS/Android Compatibility
 1. **Correlation Tag**:
-   - Every actionable notification is guaranteed to have a `tag`. If `options.Tag` is omitted, the service generates `nd-{shortScopeHash}-{shortGuid}`.
-   - If a new actionable notification is sent with a `tag` that an observed handle already uses, that handle's streams complete (pending waiters get `NotificationOutcome.Cancelled`), mirroring how iOS/Android replace the notification in-place.
+   - Every actionable and tracked notification is guaranteed to have a `tag`. If `options.Tag` is omitted, the service generates `nd-{shortScopeHash}-{shortGuid}`. Both also carry `nd_correlation_id`, so action and dismissal events from an older notification that used the same tag are ignored.
+   - A plain `Send` never adds a tag or any other `data` the caller did not ask for (see Decision 5).
+   - If a new actionable or tracked notification is sent with a `tag` that an observed handle already uses, that handle's streams complete (pending waiters get `NotificationOutcome.Cancelled`), mirroring how iOS/Android replace the notification in-place.
 2. **Action ID Encoding**:
    - Standard button actions are encoded as `nd:{correlationId}:{index}` on the wire, preventing collisions across apps and removing string-length/character restrictions on user action keys.
    - **Text Input actions**:
@@ -629,8 +672,8 @@ sequenceDiagram
 ### 6. App Lifecycle & Zero Overhead
 
 - **Lazy activation**: `AppScopedHaContextProvider` creates `NotificationService` lazily on first access. Apps that never use notifications allocate nothing and create zero event subscriptions.
-- **No handle registry**: The service keeps no references to the handles it returns. Each handle holds its own tag, correlation ID, targets and action map, and its `Responses` stream filters one shared, ref-counted subscription to `IHaContext.Events`. Consequences:
-  - A handle nobody observes is garbage collected as soon as the caller drops it; sending many actionable notifications without clearing them does not accumulate state.
+- **No handle registry**: The service keeps no references to the handles it returns. Each handle holds its own tag, correlation ID, targets and action map, and its `Responses`/`Cleared` streams filter one shared, ref-counted subscription to `IHaContext.Events`. Consequences:
+  - A handle nobody observes is garbage collected as soon as the caller drops it; sending many tracked or actionable notifications without clearing them does not accumulate state.
   - `IHaContext.Events` is only subscribed while at least one handle stream is observed (e.g. during an `AskAsync`).
   - An observed handle keeps working even if the caller drops the handle variable: the subscription, not the handle, defines the lifetime, as with any Rx stream. Unsubscribe (or `Clear`/`Dispose` the handle) to stop.
   - Superseding by tag only affects handles that are observed at the moment the new notification is sent; `AskAsync` subscribes before it dispatches, so it never misses a fast response.
@@ -691,6 +734,7 @@ Internal tests in `NetDaemon.HassModel.Tests` will verify:
 - Both `INotifyEntityCore` (`notify.send_message` with and without `data`) and `NotificationTarget` (`notify.<service>`) dispatch paths.
 - Wire payload serialization for iOS/Android (buttons, single/multiple text inputs, URI, camera entity, critical alerts, `AdditionalData` merge).
 - Correlation across concurrent prompts, duplicate `tag` superseding, `mobile_app_notification_cleared`, timeout via `FakeTimeProvider`, multi-target `clear_notification`, mixed entity + legacy service broadcasts, and scoped app disposal cleanup.
+- `SendTracked`: generated vs explicit tags, `Update` keeping tag and correlation ID, `Cleared` emitting only for matching correlation IDs, same-tag superseding of tracked and actionable handles, multi-target dispatch and clear, and `ClearOnAppStop`.
 - Handle lifetime: unobserved handles are garbage collected, `IHaContext.Events` is only subscribed while a handle is observed, observed handles keep working after the caller drops them, closed handles complete immediately, and `AskAsync` catches responses emitted during dispatch.
 - `NotificationTargetsGenerator` output (prefix stripping, collision handling, `AddHomeAssistantGenerated` registration) and `NotifyEntity` implementing `INotifyEntityCore`.
 
@@ -746,3 +790,5 @@ Internal tests in `NetDaemon.HassModel.Tests` will verify:
 2. **Built-in `YesNo` convenience overload:** Included as `AskConfirmationAsync(...) -> Task<bool?>` on both `INotificationService` and `NotificationTargetExtensions` (single and multi-target), returning `true` for confirm, `false` for cancel, and `null` for cleared/timed-out/cancelled.
 3. **Empty `NotificationTargets` generation:** Always generated (with `MobileApps => []` when no legacy `notify.*` services exist) so `AddHomeAssistantGenerated()` stays predictable.
 4. **Handling responses after NetDaemon restart:** Deferred to a future follow-up ADR (`OnAction(string actionId)` stateless registration).
+5. **Handles for non-actionable notifications: `SendTracked` instead of `Send` returning a handle.** A handle is only useful when the notification has a tag. Making `Send` return a handle would mean generating a tag when the caller gave none, which adds a `data` payload to every plain `Send`. That breaks the guarantee that `Send` works on every target: `notify.send_message` on `notify` entities accepts only `message` and `title`, and non-Companion-App legacy services (telegram, smtp, …) interpret `data` in their own way. Alternatives were considered and rejected: generating tags only for `mobile_app_*` targets (behaviour depends on target type) and a nullable `Tag` whose `Clear()` throws (fails at runtime). So `Send` stays fire-and-forget (`void`, payload exactly as requested) and `SendTracked` always tags and returns an `INotificationHandle`; the return type tells the caller which contract they get. `SendActionable` was not reused because a notification without buttons is not actionable.
+6. **Handles are interfaces, not classes.** `INotificationService` is an interface so it can be mocked, decorated, or reimplemented. Its return types must therefore be creatable outside NetDaemon too: a sealed handle class with an internal constructor would make `SendTracked`/`SendActionable` impossible to implement in a mock, fake, or decorator. Data types stay records (`NotificationResponse<TAction>`, `NotificationCleared`, `NotificationOptions`) because they carry no behaviour and can be constructed directly. Rule of thumb for this namespace: interfaces for things with several implementations (`INotificationTarget`), injected services (`INotificationService`), and behavioural types those services return (the handles); records for data.

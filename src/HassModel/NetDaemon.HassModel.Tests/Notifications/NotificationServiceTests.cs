@@ -750,4 +750,265 @@ public class NotificationServiceTests
         response.Outcome.Should().Be(NotificationOutcome.ActionSelected);
         response.Action.Should().Be(GarageAction.Close);
     }
+
+    private static (string Tag, string CorrelationId, Dictionary<string, object?> Data) ExtractTrackedMetadata(DispatchedCall call)
+    {
+        var nestedData = call.Data!["data"].Should().BeOfType<Dictionary<string, object?>>().Subject;
+        var tag = nestedData["tag"].Should().BeOfType<string>().Subject;
+        var correlationId = nestedData[NotificationPayloadBuilder.CorrelationIdField].Should().BeOfType<string>().Subject;
+        return (tag, correlationId, nestedData);
+    }
+
+    [Fact]
+    public void SendTracked_WithoutTag_GeneratesTagAndCorrelationId_AndClearDismissesAndCompletes()
+    {
+        var (haMock, _, calls) = CreateFakeHaContext();
+        using var service = new NotificationService(haMock.Object);
+        var target = service.Target("mobile_app_tomas_iphone");
+
+        var handle = service.SendTracked(target, "Garage door is open", "Garage");
+
+        calls.Should().ContainSingle();
+        calls[0].Service.Should().Be("mobile_app_tomas_iphone");
+        calls[0].Data!["message"].Should().Be("Garage door is open");
+        calls[0].Data!["title"].Should().Be("Garage");
+
+        var (tag, correlationId, data) = ExtractTrackedMetadata(calls[0]);
+        tag.Should().StartWith("nd-").And.Be(handle.Tag);
+        correlationId.Should().NotBeNullOrEmpty();
+        data.Should().NotContainKey("actions");
+        handle.Targets.Should().ContainSingle().Which.Should().Be(target);
+
+        var clearedCompleted = false;
+        handle.Cleared.Subscribe(_ => { }, () => clearedCompleted = true);
+
+        handle.Clear();
+
+        calls.Should().HaveCount(2);
+        calls[1].Data!["message"].Should().Be("clear_notification");
+        var clearData = calls[1].Data!["data"].Should().BeOfType<Dictionary<string, object?>>().Subject;
+        clearData["tag"].Should().Be(tag);
+        clearedCompleted.Should().BeTrue();
+    }
+
+    [Fact]
+    public void SendTracked_WithTag_UsesItAndUpdateReplacesInPlaceWithSameCorrelation()
+    {
+        var (haMock, _, calls) = CreateFakeHaContext();
+        using var service = new NotificationService(haMock.Object);
+        var target = service.Target("mobile_app_tomas_iphone");
+
+        using var handle = service.SendTracked(
+            target,
+            "Garage door is open",
+            options: new NotificationOptions { Tag = "garage_door_open", Channel = "garage" });
+
+        handle.Tag.Should().Be("garage_door_open");
+        var (tag, correlationId, data) = ExtractTrackedMetadata(calls[0]);
+        tag.Should().Be("garage_door_open");
+        data["channel"].Should().Be("garage");
+
+        // Update keeps the handle's tag even when the new options specify another one
+        handle.Update("Garage door closed", options: new NotificationOptions { Tag = "something_else", Channel = "garage" });
+
+        calls.Should().HaveCount(2);
+        calls[1].Data!["message"].Should().Be("Garage door closed");
+        var (updatedTag, updatedCorrelationId, updatedData) = ExtractTrackedMetadata(calls[1]);
+        updatedTag.Should().Be("garage_door_open");
+        updatedCorrelationId.Should().Be(correlationId);
+        updatedData["channel"].Should().Be("garage");
+        updatedData.Should().NotContainKey("actions");
+    }
+
+    [Fact]
+    public void SendTracked_ClearedEvent_EmitsOnCleared_AndIgnoresOtherCorrelationIds()
+    {
+        var (haMock, events, calls) = CreateFakeHaContext();
+        using var service = new NotificationService(haMock.Object);
+        var target = service.Target("mobile_app_tomas_iphone");
+
+        using var handle = service.SendTracked(target, "Laundry done", options: new NotificationOptions { Tag = "laundry" });
+        var (_, correlationId, _) = ExtractTrackedMetadata(calls[0]);
+
+        var cleared = new List<NotificationCleared>();
+        handle.Cleared.Subscribe(cleared.Add);
+
+        // A dismissal of another notification that used the same tag must be ignored
+        events.OnNext(CreateHaEvent("mobile_app_notification_cleared", new
+        {
+            tag = "laundry",
+            nd_correlation_id = "other123"
+        }));
+        cleared.Should().BeEmpty();
+
+        events.OnNext(CreateHaEvent("mobile_app_notification_cleared", new
+        {
+            tag = "laundry",
+            nd_correlation_id = correlationId,
+            device_id = "device-1"
+        }));
+
+        cleared.Should().ContainSingle();
+        cleared[0].Tag.Should().Be("laundry");
+        cleared[0].DeviceId.Should().Be("device-1");
+        cleared[0].RespondedTarget.Should().Be(target);
+        cleared[0].RawEventData.Should().NotBeNull();
+
+        // Action events are not relevant for a tracked notification and must not throw
+        events.OnNext(CreateHaEvent("mobile_app_notification_action", new { action = "SOMETHING", tag = "laundry" }));
+        cleared.Should().ContainSingle();
+    }
+
+    [Fact]
+    public void SendTracked_SameTagSupersedesPreviousHandle()
+    {
+        var (haMock, events, calls) = CreateFakeHaContext();
+        using var service = new NotificationService(haMock.Object);
+        var target = service.Target("mobile_app_tomas_iphone");
+        var options = new NotificationOptions { Tag = "garage" };
+
+        var first = service.SendTracked(target, "Garage door is open", options: options);
+        var firstCompleted = false;
+        var firstCleared = new List<NotificationCleared>();
+        first.Cleared.Subscribe(firstCleared.Add, () => firstCompleted = true);
+
+        using var second = service.SendTracked(target, "Garage door closed", options: options);
+        var secondCleared = new List<NotificationCleared>();
+        second.Cleared.Subscribe(secondCleared.Add);
+
+        firstCompleted.Should().BeTrue();
+
+        var (_, secondCorrelationId, _) = ExtractTrackedMetadata(calls[1]);
+        events.OnNext(CreateHaEvent("mobile_app_notification_cleared", new
+        {
+            tag = "garage",
+            nd_correlation_id = secondCorrelationId
+        }));
+
+        firstCleared.Should().BeEmpty();
+        secondCleared.Should().ContainSingle();
+    }
+
+    [Fact]
+    public async Task SendTracked_SupersedesPendingActionableNotificationWithSameTag()
+    {
+        var (haMock, _, _) = CreateFakeHaContext();
+        using var service = new NotificationService(haMock.Object);
+        var target = service.Target("mobile_app_tomas_iphone");
+
+        var askTask = service.AskAsync(
+            target,
+            "Close the garage?",
+            [NotificationAction.Button(GarageAction.Close, "Close")],
+            options: new NotificationOptions { Tag = "garage" });
+
+        // The phone replaces the actionable notification, so its buttons can no longer be tapped
+        using var handle = service.SendTracked(target, "Garage door closed", options: new NotificationOptions { Tag = "garage" });
+
+        (await askTask).Outcome.Should().Be(NotificationOutcome.Cancelled);
+    }
+
+    [Fact]
+    public void SendActionable_ClearedEvent_EmitsOnBothResponsesAndCleared()
+    {
+        var (haMock, events, calls) = CreateFakeHaContext();
+        using var service = new NotificationService(haMock.Object);
+        var target = service.Target("mobile_app_tomas_iphone");
+
+        using var handle = service.SendActionable(
+            target,
+            "Washing machine finished",
+            [NotificationAction.Button(GarageAction.Close, "Done")],
+            options: new NotificationOptions { Tag = "washer" });
+
+        INotificationHandle baseHandle = handle;
+        var responses = new List<NotificationResponse<GarageAction>>();
+        var cleared = new List<NotificationCleared>();
+        handle.Responses.Subscribe(responses.Add);
+        baseHandle.Cleared.Subscribe(cleared.Add);
+
+        var (_, _, correlationId) = ExtractNotificationMetadata(calls[0]);
+        events.OnNext(CreateHaEvent("mobile_app_notification_cleared", new
+        {
+            tag = "washer",
+            nd_correlation_id = correlationId
+        }));
+
+        responses.Should().ContainSingle().Which.Outcome.Should().Be(NotificationOutcome.Cleared);
+        cleared.Should().ContainSingle().Which.Tag.Should().Be("washer");
+    }
+
+    [Fact]
+    public void SendTracked_ExtensionOnTargetList_DispatchesToAllTargetsWithOneTag()
+    {
+        var (haMock, _, calls) = CreateFakeHaContext();
+        var phoneA = new NotificationTarget(haMock.Object, "mobile_app_phone_a");
+        var phoneB = new NotificationTarget(haMock.Object, "mobile_app_phone_b");
+
+        using var handle = new[] { phoneA, phoneB }.SendTracked("Garage door is open");
+
+        calls.Select(c => c.Service).Should().Equal("mobile_app_phone_a", "mobile_app_phone_b");
+        ExtractTrackedMetadata(calls[0]).Tag.Should().Be(handle.Tag);
+        ExtractTrackedMetadata(calls[1]).Tag.Should().Be(handle.Tag);
+
+        handle.Clear();
+
+        calls.Skip(2).Select(c => c.Service).Should().Equal("mobile_app_phone_a", "mobile_app_phone_b");
+        calls.Skip(2).Should().OnlyContain(c => Equals(c.Data!["message"], "clear_notification"));
+    }
+
+    [Fact]
+    public void SendTracked_EmptyTargetList_Throws()
+    {
+        var act = () => Array.Empty<INotificationTarget>().SendTracked("Garage door is open");
+
+        act.Should().Throw<ArgumentException>();
+    }
+
+    [Fact]
+    public async Task Dispose_CompletesTrackedHandles_AndHonorsClearOnAppStop()
+    {
+        var (haMock, _, calls) = CreateFakeHaContext();
+        var service = new NotificationService(haMock.Object);
+        var target = service.Target("mobile_app_tomas_iphone");
+
+        var keep = service.SendTracked(target, "Keep on stop", options: new NotificationOptions { Tag = "keep_me" });
+        var clear = service.SendTracked(target, "Clear on stop", options: new NotificationOptions { Tag = "clear_me", ClearOnAppStop = true });
+
+        var keepCompleted = false;
+        var clearCompleted = false;
+        keep.Cleared.Subscribe(_ => { }, () => keepCompleted = true);
+        clear.Cleared.Subscribe(_ => { }, () => clearCompleted = true);
+
+        await service.DisposeAsync();
+
+        keepCompleted.Should().BeTrue();
+        clearCompleted.Should().BeTrue();
+
+        var clearCalls = calls.Where(c => Equals(c.Data?["message"], "clear_notification")).ToList();
+        clearCalls.Should().ContainSingle();
+        clearCalls[0].Data!["data"].Should().BeOfType<Dictionary<string, object?>>().Which["tag"].Should().Be("clear_me");
+    }
+
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference SendUnobservedTracked(NotificationService service, INotificationTarget target) =>
+        new(service.SendTracked(target, "Garage door is open"));
+
+    [Fact]
+    public void UnobservedTrackedHandle_IsNotRetainedByTheService()
+    {
+        var (haMock, events, _) = CreateFakeHaContext();
+        using var service = new NotificationService(haMock.Object);
+        var target = service.Target("mobile_app_tomas_iphone");
+
+        var handle = SendUnobservedTracked(service, target);
+
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+
+        handle.IsAlive.Should().BeFalse();
+        events.HasObservers.Should().BeFalse();
+    }
 }

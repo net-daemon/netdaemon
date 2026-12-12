@@ -31,6 +31,28 @@ public interface INotificationService
         NotificationOptions? options = null);
 
     /// <summary>
+    /// Sends a notification to a single target and returns a handle to update or clear it later, or to observe its dismissal.
+    /// The notification always carries a tag: <see cref="NotificationOptions.Tag"/> when supplied, otherwise a generated one.
+    /// Intended for Home Assistant Companion App targets, which support tags.
+    /// </summary>
+    INotificationHandle SendTracked(
+        INotificationTarget target,
+        string message,
+        string? title = null,
+        NotificationOptions? options = null);
+
+    /// <summary>
+    /// Sends a notification to multiple targets and returns a handle to update or clear it later, or to observe its dismissal.
+    /// The notification always carries a tag: <see cref="NotificationOptions.Tag"/> when supplied, otherwise a generated one.
+    /// Intended for Home Assistant Companion App targets, which support tags.
+    /// </summary>
+    INotificationHandle SendTracked(
+        IEnumerable<INotificationTarget> targets,
+        string message,
+        string? title = null,
+        NotificationOptions? options = null);
+
+    /// <summary>
     /// Sends an actionable notification to a single target and awaits the user's response.
     /// </summary>
     Task<NotificationResponse<TAction>> AskAsync<TAction>(
