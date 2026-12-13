@@ -3,7 +3,8 @@ using NetDaemon.HassModel.Notifications.Internal;
 namespace NetDaemon.HassModel.Notifications;
 
 /// <summary>
-/// Represents a legacy Home Assistant <c>notify.*</c> service target (such as <c>notify.mobile_app_*</c> or a notify group).
+/// A legacy Home Assistant <c>notify.*</c> service that is not a Companion App device, such as a notify group,
+/// Telegram or SMTP. Supports plain messages only; use <see cref="MobileAppTarget"/> for <c>notify.mobile_app_*</c>.
 /// </summary>
 /// <param name="HaContext">The Home Assistant context used to invoke the notify service.</param>
 /// <param name="ServiceName">The service name within the <c>notify</c> domain (without the <c>notify.</c> prefix).</param>
@@ -26,12 +27,11 @@ public sealed record NotificationTarget(
         StringComparer.OrdinalIgnoreCase.GetHashCode(ServiceName);
 
     /// <inheritdoc />
-    public void DispatchNotification(string message, string? title, object? data)
+    public void DispatchNotification(string message, string? title)
     {
         ArgumentNullException.ThrowIfNull(HaContext);
         ArgumentException.ThrowIfNullOrEmpty(ServiceName);
 
-        var payload = NotificationPayloadBuilder.BuildLegacyServicePayload(message, title, data);
-        HaContext.CallService("notify", ServiceName, data: payload);
+        HaContext.CallService("notify", ServiceName, data: NotificationPayloadBuilder.BuildServicePayload(message, title, data: null));
     }
 }

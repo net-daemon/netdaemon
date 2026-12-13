@@ -1,4 +1,3 @@
-using Microsoft.Extensions.Logging;
 using NetDaemon.HassModel.Entities;
 using NetDaemon.HassModel.Notifications;
 using NetDaemon.HassModel.Notifications.Internal;
@@ -16,9 +15,9 @@ public class NotificationPayloadBuilderTests
     }
 
     [Fact]
-    public void BuildLegacyServicePayload_OmitsNullTitleAndData()
+    public void BuildServicePayload_OmitsNullTitleAndData()
     {
-        var payload = NotificationPayloadBuilder.BuildLegacyServicePayload("Hello", title: null, data: null);
+        var payload = NotificationPayloadBuilder.BuildServicePayload("Hello", title: null, data: null);
 
         payload.Should().ContainKey("message").WhoseValue.Should().Be("Hello");
         payload.Should().NotContainKey("title");
@@ -26,13 +25,23 @@ public class NotificationPayloadBuilderTests
     }
 
     [Fact]
-    public void BuildEntityServicePayload_OmitsNullDataForGenericNotifyEntities()
+    public void BuildData_AddsTagCorrelationIdOptionsAndAdditionalData()
     {
-        var payload = NotificationPayloadBuilder.BuildEntityServicePayload("Hello", "Greeting", data: null);
+        var options = new NotificationOptions
+        {
+            Channel = "garage",
+            Importance = "high",
+            AdditionalData = new Dictionary<string, object?> { ["notification_icon"] = "mdi:garage" }
+        };
 
-        payload.Should().ContainKey("message").WhoseValue.Should().Be("Hello");
-        payload.Should().ContainKey("title").WhoseValue.Should().Be("Greeting");
-        payload.Should().NotContainKey("data");
+        var data = NotificationPayloadBuilder.BuildData("garage_open", "abc12345", options);
+
+        data["tag"].Should().Be("garage_open");
+        data[NotificationPayloadBuilder.CorrelationIdField].Should().Be("abc12345");
+        data["channel"].Should().Be("garage");
+        data["importance"].Should().Be("high");
+        data["notification_icon"].Should().Be("mdi:garage");
+        data.Should().NotContainKey("actions");
     }
 
     [Fact]
@@ -63,12 +72,11 @@ public class NotificationPayloadBuilderTests
             NotificationAction.OpenUri("Open camera", "/lovelace/cameras", icon: "sfsymbols:video")
         ];
 
-        var built = NotificationPayloadBuilder.BuildActionableData("garage_open", "abc12345", actions, options, logger: null);
+        var built = NotificationPayloadBuilder.BuildActionableData("garage_open", "abc12345", actions, options);
 
-        built.Tag.Should().Be("garage_open");
         built.Data[NotificationPayloadBuilder.CorrelationIdField].Should().Be("abc12345");
         built.ActionMap.Should().ContainKey("nd:abc12345:0").WhoseValue.Should().Be(TestAction.Approve);
-        built.HasSingleTextInput.Should().BeFalse();
+        built.ActionMap.Should().NotContainKey("REPLY");
 
         built.Data["tag"].Should().Be("garage_open");
         built.Data["group"].Should().Be("security");
@@ -113,10 +121,8 @@ public class NotificationPayloadBuilderTests
             NotificationAction.Button(TestAction.Deny, "Keep armed")
         ];
 
-        var built = NotificationPayloadBuilder.BuildActionableData("alarm_tag", "corr0001", actions, options: null, logger: null);
+        var built = NotificationPayloadBuilder.BuildActionableData("alarm_tag", "corr0001", actions, options: null);
 
-        built.HasSingleTextInput.Should().BeTrue();
-        built.SingleTextInputKey.Should().Be(TestAction.Reply);
         built.ActionMap["REPLY"].Should().Be(TestAction.Reply);
         built.ActionMap["nd:corr0001:1"].Should().Be(TestAction.Deny);
 
@@ -129,30 +135,19 @@ public class NotificationPayloadBuilderTests
     }
 
     [Fact]
-    public void BuildActionableData_MultipleTextInputs_UsesUniqueWireIdsAndLogsWarning()
+    public void BuildActionableData_MultipleTextInputs_UsesUniqueWireIds()
     {
-        var loggerMock = new Mock<ILogger>();
-
         NotificationActionItem<TestAction>[] actions =
         [
             NotificationAction.TextInput(TestAction.Reply, "Reply 1"),
             NotificationAction.TextInput(TestAction.SecondReply, "Reply 2")
         ];
 
-        var built = NotificationPayloadBuilder.BuildActionableData("multi_reply", "corr0002", actions, options: null, loggerMock.Object);
+        var built = NotificationPayloadBuilder.BuildActionableData("multi_reply", "corr0002", actions, options: null);
 
-        built.HasSingleTextInput.Should().BeFalse();
+        built.ActionMap.Should().NotContainKey("REPLY");
         built.ActionMap.Should().ContainKey("nd:corr0002:0").WhoseValue.Should().Be(TestAction.Reply);
         built.ActionMap.Should().ContainKey("nd:corr0002:1").WhoseValue.Should().Be(TestAction.SecondReply);
-
-        loggerMock.Verify(
-            l => l.Log(
-                LogLevel.Warning,
-                It.IsAny<EventId>(),
-                It.IsAny<It.IsAnyType>(),
-                It.IsAny<Exception?>(),
-                It.IsAny<Func<It.IsAnyType, Exception?, string>>()),
-            Times.Once);
     }
 
     [Fact]
@@ -169,7 +164,7 @@ public class NotificationPayloadBuilderTests
 
         NotificationActionItem<TestAction>[] actions = [NotificationAction.Button(TestAction.Approve, "OK")];
 
-        var built = NotificationPayloadBuilder.BuildActionableData("cam_tag", "corr0003", actions, options, logger: null);
+        var built = NotificationPayloadBuilder.BuildActionableData("cam_tag", "corr0003", actions, options);
 
         built.Data["entity_id"].Should().Be("camera.front_door");
         built.Data["image"].Should().Be("/local/custom.jpg");

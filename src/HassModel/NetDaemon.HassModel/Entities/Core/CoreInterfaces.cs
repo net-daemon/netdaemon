@@ -74,9 +74,10 @@ public interface INotifyEntityCore : IEntityCore, INotificationTarget
         ((IEntityCore)this).HaContext.GetState(EntityId)?.Attributes?.GetValueOrDefault("friendly_name")?.ToString();
 
     /// <inheritdoc />
-    void INotificationTarget.DispatchNotification(string message, string? title, object? data)
+    void INotificationTarget.DispatchNotification(string message, string? title)
     {
-        var payload = NotificationPayloadBuilder.BuildEntityServicePayload(message, title, data);
+        // notify.send_message only accepts message and title
+        var payload = NotificationPayloadBuilder.BuildServicePayload(message, title, data: null);
         ((IEntityCore)this).HaContext.CallService("notify", "send_message", ServiceTarget.FromEntity(EntityId), payload);
     }
 }

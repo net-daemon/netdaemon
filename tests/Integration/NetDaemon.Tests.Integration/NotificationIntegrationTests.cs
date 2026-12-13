@@ -34,10 +34,8 @@ public class NotificationIntegrationTests(HomeAssistantLifetime homeAssistantLif
     public async Task ActionableNotification_AskAsync_RoundTripsThroughHomeAssistantAndAutoClears()
     {
         var haContext = Services.GetRequiredService<IHaContext>();
-        var notificationService = Services.GetRequiredService<INotificationService>();
-
-        var phone1 = notificationService.Target("mobile_app_test_phone_1", "Test Phone 1");
-        var phone2 = notificationService.Target("mobile_app_test_phone_2", "Test Phone 2");
+        var phone1 = new MobileAppTarget(haContext, "mobile_app_test_phone_1", "Test Phone 1");
+        var phone2 = new MobileAppTarget(haContext, "mobile_app_test_phone_2", "Test Phone 2");
         var tag = $"nd_integration_ask_{Guid.NewGuid():N}";
 
         // Watch for the follow-up clear_notification call_service event on Home Assistant's event bus
@@ -66,7 +64,7 @@ public class NotificationIntegrationTests(HomeAssistantLifetime homeAssistantLif
                 });
             });
 
-        var askTask = new INotificationTarget[] { phone1, phone2 }.AskAsync(
+        var askTask = new[] { phone1, phone2 }.AskAsync(
             message: "Garage door is open",
             actions:
             [
@@ -74,11 +72,7 @@ public class NotificationIntegrationTests(HomeAssistantLifetime homeAssistantLif
                 NotificationAction.Button(GarageIntegrationAction.Ignore, "Leave open")
             ],
             title: "Integration test",
-            options: new NotificationOptions
-            {
-                Tag = tag,
-                AutoClearOnComplete = true
-            },
+            options: new NotificationOptions { Tag = tag },
             timeout: TimeSpan.FromSeconds(10));
 
         var response = (await FluentAssertions.FluentActions.Awaiting(() => askTask)
@@ -97,8 +91,7 @@ public class NotificationIntegrationTests(HomeAssistantLifetime homeAssistantLif
     public async Task ActionableNotification_TextInputReply_RoundTripsReplyTextThroughHomeAssistant()
     {
         var haContext = Services.GetRequiredService<IHaContext>();
-        var notificationService = Services.GetRequiredService<INotificationService>();
-        var phone1 = notificationService.Target("mobile_app_test_phone_1", "Test Phone 1");
+        var phone1 = new MobileAppTarget(haContext, "mobile_app_test_phone_1", "Test Phone 1");
         var tag = $"nd_integration_reply_{Guid.NewGuid():N}";
 
         using var simulatedPhone = haContext.Events
@@ -142,8 +135,7 @@ public class NotificationIntegrationTests(HomeAssistantLifetime homeAssistantLif
     public async Task ActionableNotification_ClearedEvent_ReturnsClearedOutcome()
     {
         var haContext = Services.GetRequiredService<IHaContext>();
-        var notificationService = Services.GetRequiredService<INotificationService>();
-        var phone1 = notificationService.Target("mobile_app_test_phone_1", "Test Phone 1");
+        var phone1 = new MobileAppTarget(haContext, "mobile_app_test_phone_1", "Test Phone 1");
         var tag = $"nd_integration_cleared_{Guid.NewGuid():N}";
 
         using var simulatedPhone = haContext.Events
@@ -184,9 +176,9 @@ public class NotificationIntegrationTests(HomeAssistantLifetime homeAssistantLif
         var generatedCode = Generator.BuildCompilationUnit("IntegrationGenerated", generatedTypes).ToString();
 
         generatedCode.Should().Contain("public sealed partial class NotificationTargets");
-        generatedCode.Should().Contain("public NotificationTarget TestPhone1 => new(_haContext, \"mobile_app_test_phone_1\", \"Test Phone 1\");");
-        generatedCode.Should().Contain("public NotificationTarget TestPhone2 => new(_haContext, \"mobile_app_test_phone_2\", \"Test Phone 2\");");
-        generatedCode.Should().Contain("public IReadOnlyList<NotificationTarget> MobileApps => [TestPhone1, TestPhone2];");
+        generatedCode.Should().Contain("public MobileAppTarget TestPhone1 => new(_haContext, \"mobile_app_test_phone_1\", \"Test Phone 1\");");
+        generatedCode.Should().Contain("public MobileAppTarget TestPhone2 => new(_haContext, \"mobile_app_test_phone_2\", \"Test Phone 2\");");
+        generatedCode.Should().Contain("public IReadOnlyList<MobileAppTarget> MobileApps => [TestPhone1, TestPhone2];");
     }
 
     private static bool IsNotifyCallService(Event haEvent, string expectedService, out JsonElement serviceData)

@@ -55,12 +55,12 @@ public class NotificationTargetsGeneratorTests
         notificationTargetsBlock.Should().NotContain("SendMessage");
 
         // Mobile app targets with stripped prefix and collision resolution
-        generatedCode.Should().Contain("public NotificationTarget TomasIphone => new(_haContext, \"mobile_app_tomas_iphone\", \"Tomas Iphone\");");
-        generatedCode.Should().Contain("public NotificationTarget AnnaPixel => new(_haContext, \"mobile_app_anna_pixel\", \"Anna Pixel\");");
+        generatedCode.Should().Contain("public MobileAppTarget TomasIphone => new(_haContext, \"mobile_app_tomas_iphone\", \"Tomas Iphone\");");
+        generatedCode.Should().Contain("public MobileAppTarget AnnaPixel => new(_haContext, \"mobile_app_anna_pixel\", \"Anna Pixel\");");
         generatedCode.Should().Contain("public NotificationTarget FamilyPhones => new(_haContext, \"family_phones\", \"Family Phones\");");
         generatedCode.Should().Contain("public NotificationTarget Tablet => new(_haContext, \"tablet\", \"Tablet\");");
-        generatedCode.Should().Contain("public NotificationTarget MobileAppTablet => new(_haContext, \"mobile_app_tablet\", \"Tablet\");");
-        generatedCode.Should().Contain("public IReadOnlyList<NotificationTarget> MobileApps => [AnnaPixel, MobileAppTablet, TomasIphone];");
+        generatedCode.Should().Contain("public MobileAppTarget MobileAppTablet => new(_haContext, \"mobile_app_tablet\", \"Tablet\");");
+        generatedCode.Should().Contain("public IReadOnlyList<MobileAppTarget> MobileApps => [AnnaPixel, MobileAppTablet, TomasIphone];");
 
         // NotifyEntity automatically implements INotifyEntityCore
         generatedCode.Should().Contain("public partial record NotifyEntity : Entity<NotifyEntity, EntityState<NotifyAttributes>, NotifyAttributes>, INotifyEntityCore");
@@ -84,8 +84,10 @@ public class NotificationTargetsGeneratorTests
                 public SampleNotificationApp(Entities entities, NotificationTargets targets)
                 {
                     entities.Notify.TomasPhone.Send("Doorbell", "Front door");
-                    targets.TomasIphone.Send("Hello", "Test");
-                    targets.MobileApps.Send("Broadcast");
+                    targets.FamilyPhones.Send("Plain message");
+                    NotificationHandle handle = targets.TomasIphone.Send("Hello", "Test");
+                    handle.Clear();
+                    targets.MobileApps.Send("Broadcast", options: new NotificationOptions { Channel = "info" });
                     _ = targets.TomasIphone.AskAsync(
                         "Garage open",
                         [
@@ -111,7 +113,7 @@ public class NotificationTargetsGeneratorTests
         var generatedCode = CodeGenTestHelper.GenerateCompilationUnit(_settings, states, []).ToString();
 
         generatedCode.Should().Contain("public sealed partial class NotificationTargets");
-        generatedCode.Should().Contain("public IReadOnlyList<NotificationTarget> MobileApps => [];");
+        generatedCode.Should().Contain("public IReadOnlyList<MobileAppTarget> MobileApps => [];");
         generatedCode.Should().Contain("serviceCollection.AddTransient<NotificationTargets>();");
 
         CodeGenTestHelper.AssertCodeCompiles(generatedCode, string.Empty);

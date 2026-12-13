@@ -13,7 +13,7 @@ public sealed record NotificationCleared
     /// <summary>
     /// The target on which the notification was dismissed, when it could be resolved from the event metadata.
     /// </summary>
-    public INotificationTarget? RespondedTarget { get; init; }
+    public MobileAppTarget? RespondedTarget { get; init; }
 
     /// <summary>
     /// The Home Assistant device ID reported in the notification event, if present.

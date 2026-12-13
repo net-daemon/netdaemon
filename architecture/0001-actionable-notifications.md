@@ -1,7 +1,7 @@
 # ADR-0001: Strongly-Typed Actionable Notifications
 
 - **Status:** Implemented
-- **Date:** 2026-12-09 (Updated 2026-12-12: added `SendTracked` and the non-generic `INotificationHandle`)
+- **Date:** 2026-12-09 (Updated 2026-12-13: Companion App targets as their own type, extension methods only, no `INotificationService`)
 - **Authors:** NetDaemon Architecture Proposal
 - **Target Version:** NetDaemon V7+ (.NET 11 / C# 14)
 
@@ -9,32 +9,32 @@
 
 Home Assistant's Companion App (iOS and Android) supports rich **actionable notifications**: push notifications with interactive buttons, inline text replies (`REPLY` / `behavior: "textInput"`), URI actions, camera snapshots, critical alerts, in-place updates via `tag`, dismissal detection (`mobile_app_notification_cleared`), and remote dismissal (`clear_notification`).
 
-Meanwhile, Home Assistant is also transitioning integrations from legacy per-target services (`notify.mobile_app_*`, `notify.<group>`) toward modern **`notify.*` entities** invoked via `notify.send_message`.
+Meanwhile, Home Assistant is also transitioning integrations from legacy per-target services (`notify.mobile_app_*`, `notify.<group>`) toward modern **`notify.*` entities** invoked via `notify.send_message`. `notify.send_message` only accepts `message` and `title`; the Companion App features above still require the legacy `notify.mobile_app_*` services with a `data` payload.
 
 Today, NetDaemon users can call generated `notify.mobile_app_*` services via `Services.Notify` or `notify.send_message` on `NotifyEntity`, but building an actionable notification requires significant untyped boilerplate (as seen in the current `hass_model_notifications` documentation):
 
 - Action payloads must be constructed as untyped anonymous objects matching platform-specific JSON schemas.
 - Users must manually subscribe to the global `mobile_app_notification_action` event stream on `IHaContext.Events` and manually parse `DataElement`.
 - Users must invent unique action IDs and tags by hand to avoid collisions across apps or concurrent notifications.
-- Handling timeouts, dismissed notifications (`mobile_app_notification_cleared`), multi-device broadcasts ("first responder clears all other phones"), and app shutdown cleanup must be re-implemented in every app.
+- Handling timeouts, dismissed notifications (`mobile_app_notification_cleared`), and multi-device broadcasts ("first responder clears all other phones") must be re-implemented in every app.
 - Platform differences between iOS and Android (such as `action: "REPLY"` vs `behavior: "textInput"`, `action: "URI"`, camera snapshot paths, and critical alert payloads) are error-prone and easy to get wrong.
 
-Because actionable notifications require **zero third-party NuGet dependencies** (only `IHaContext`, `IHaRegistry`, `System.Reactive`, and .NET's `TimeProvider`), placing them directly in `NetDaemon.HassModel` under a dedicated `NetDaemon.HassModel.Notifications` namespace — unified across **both modern HA `notify.*` entities and legacy `notify.*` services** via a single `INotificationTarget` interface — gives users a clean, zero-setup, future-proof experience.
+Because actionable notifications require **zero third-party NuGet dependencies** (only `IHaContext`, `System.Reactive`, and .NET's `TimeProvider`), placing them directly in `NetDaemon.HassModel` under a dedicated `NetDaemon.HassModel.Notifications` namespace gives users a clean, zero-setup experience.
 
 ## Goals & Non-Goals
 
 ### Goals
-- **Unified abstraction for `notify` entities and legacy `notify.*` services**: Support both modern `NotifyEntity` (`entities.Notify.*` via `INotifyEntityCore : IEntityCore, INotificationTarget`) and legacy `notify.mobile_app_*` services (`NotificationTargets.*`) through the exact same `INotificationTarget` API from day one.
-- **Zero extra injections for `notify` entities**: Apps using Home Assistant `notify` entities only need their existing `Entities` injection (`await _entities.Notify.TomasIphone.AskAsync(...)`).
-- **Zero magic strings for targets and actions**: Generate strongly-typed legacy service targets (`NotificationTargets`) via `nd-codegen`, leverage generated `NotifyEntity` via `INotifyEntityCore`, and support `enum`-typed (or strongly-typed key) actions.
-- **Zero extra NuGet setup**: Ship directly in `NetDaemon.HassModel` and register automatically in `AddScopedHaContext()`, just like `ITriggerManager`.
+- **One API for all notify targets, with capabilities in the type system**: plain messages work on every target (`notify.*` entities via `INotifyEntityCore`, any legacy `notify.*` service); options, tags, actions, updates and clearing are only available on Companion App targets (`MobileAppTarget`), so a call Home Assistant would reject does not compile.
+- **Zero extra injections for `notify` entities**: Apps sending plain messages to Home Assistant `notify` entities only need their existing `Entities` injection (`_entities.Notify.TomasPhone.Send(...)`).
+- **Zero magic strings for targets and actions**: Generate strongly-typed targets (`NotificationTargets`) via `nd-codegen`, leverage generated `NotifyEntity` via `INotifyEntityCore`, and support `enum`-typed (or strongly-typed key) actions.
+- **Zero extra NuGet or host setup**: Ship directly in `NetDaemon.HassModel`; the API consists of extension methods, so nothing needs to be registered.
 - **100% backwards compatibility**: Existing apps, `Services.Notify.*` calls, `IHaContext` mocks, and unit tests must continue working without breaking changes.
 - **Idiomatic `async/await` and reactive (`IObservable`) consumption**: Support simple request/response questions (`AskAsync`) as well as long-lived interactive handles (`SendActionable`) for Rx pipelines and in-place notification updates.
-- **Clearable non-actionable notifications**: Let apps send a plain (button-less) notification and get a handle back (`SendTracked`) to update or clear it later, or to detect when the user dismissed it, without inventing and tracking tags by hand.
-- **Automatic correlation & lifecycle management**: Automatically manage unique `tag` and action IDs, correlate action/clear events, handle timeouts, and clean up subscriptions when an app is disabled or disposed.
-- **Multi-device coordination**: Send one actionable prompt to multiple targets (even mixing `notify` entities and legacy `notify.mobile_app_*` services) and automatically clear it on remaining devices once any recipient responds (or timeout expires).
+- **Clearable notifications without bookkeeping**: Sending to a Companion App returns a handle to update or clear the notification later, or to detect when the user dismissed it, without inventing and tracking tags by hand.
+- **Automatic correlation**: Automatically manage unique `tag` and action IDs, correlate action/clear events, and handle timeouts, without keeping state between calls.
+- **Multi-device coordination**: Send one actionable prompt to multiple Companion Apps and automatically clear it on the remaining devices once any recipient responds (or the timeout expires).
 - **Cross-platform ergonomics**: Abstract iOS and Android Companion App payload differences cleanly while still offering an escape hatch (`AdditionalData`) for advanced platform-specific options.
-- **First-class testability**: Work seamlessly with mocked/faked `IHaContext` as well as direct `INotificationService` mocking, with `TimeProvider`-based deterministic timeouts.
+- **First-class testability**: Work with a mocked/faked `IHaContext`, with deterministic timeouts through an optional `TimeProvider` parameter.
 
 ### Non-Goals
 - Replacing or altering existing `Services.Notify.*` generated methods (those remain untouched for backwards compatibility and raw service calls).
@@ -49,7 +49,7 @@ Because actionable notifications require **zero third-party NuGet dependencies**
 
 ### 1. Code Generated by `nd-codegen`
 
-#### A. Modern Home Assistant `notify.*` entities (automatic via `INotifyEntityCore`)
+#### A. Home Assistant `notify.*` entities (automatic via `INotifyEntityCore`)
 By adding `INotifyEntityCore : IEntityCore, INotificationTarget` to `NetDaemon.HassModel`'s `CoreInterfaces.cs`, `nd-codegen`'s existing `EntityDomainMetadata` discovery automatically generates:
 
 ```csharp
@@ -62,10 +62,10 @@ public partial record NotifyEntity
 }
 ```
 
-Users with HA `notify` entities immediately get `_entities.Notify.TomasIphone` implementing `INotificationTarget` — with **no extra types to inject**.
+Users with HA `notify` entities immediately get `_entities.Notify.TomasPhone` implementing `INotificationTarget` — with **no extra types to inject**.
 
 #### B. Legacy `notify.*` services (`NotificationTargets`)
-For legacy services such as `notify.mobile_app_*` and notify groups (`notify.family_phones`), `nd-codegen` inspects the `notify` domain from Home Assistant's `get_services` metadata and emits a concrete `NotificationTargets` class (no extra `INotificationTargets` interface):
+For legacy services such as `notify.mobile_app_*` and notify groups (`notify.family_phones`), `nd-codegen` inspects the `notify` domain from Home Assistant's `get_services` metadata and emits a concrete `NotificationTargets` class (no extra `INotificationTargets` interface). Companion App services become `MobileAppTarget`, all others `NotificationTarget`:
 
 ```csharp
 // Generated inside HomeAssistantGenerated.cs
@@ -81,16 +81,16 @@ public sealed partial class NotificationTargets
     }
 
     /// <summary>Home Assistant service: notify.mobile_app_tomas_iphone</summary>
-    public NotificationTarget TomasIphone => new(_haContext, "mobile_app_tomas_iphone", "Tomas iPhone");
+    public MobileAppTarget TomasIphone => new(_haContext, "mobile_app_tomas_iphone", "Tomas Iphone");
 
     /// <summary>Home Assistant service: notify.mobile_app_anna_pixel</summary>
-    public NotificationTarget AnnaPixel => new(_haContext, "mobile_app_anna_pixel", "Anna Pixel");
+    public MobileAppTarget AnnaPixel => new(_haContext, "mobile_app_anna_pixel", "Anna Pixel");
 
     /// <summary>Home Assistant service: notify.family_phones</summary>
     public NotificationTarget FamilyPhones => new(_haContext, "family_phones", "Family Phones");
 
     /// <summary>All discovered Mobile App notification targets (notify.mobile_app_*).</summary>
-    public IReadOnlyList<NotificationTarget> MobileApps => [TomasIphone, AnnaPixel];
+    public IReadOnlyList<MobileAppTarget> MobileApps => [AnnaPixel, TomasIphone];
 }
 ```
 
@@ -102,13 +102,11 @@ serviceCollection.AddTransient<NotificationTargets>();
 
 ### 2. Host Registration (`Program.cs`)
 
-**No extra host setup is required.** Existing NetDaemon hosts already call `.AddNetDaemonRuntime()` (which invokes `AddScopedHaContext()`) and `.AddHomeAssistantGenerated()`.
+**No extra host setup is required.** The API consists of extension methods on the targets; `NotificationTargets` is registered by the existing `.AddHomeAssistantGenerated()`.
 
 ### 3. Usage in a NetDaemon App
 
 #### Example A: Asking a strongly-typed question (`async/await` + `enum` actions + camera snapshot + multi-device)
-
-Works identically whether targeting modern `entities.Notify.*` entities, legacy `NotificationTargets`, or a mix of both:
 
 ```csharp
 using NetDaemon.AppModel;
@@ -150,7 +148,7 @@ public sealed class GarageDoorReminderApp
 
     private async Task PromptToCloseGarageAsync(CancellationToken ct)
     {
-        var response = await new INotificationTarget[] { _targets.TomasIphone, _targets.AnnaPixel }.AskAsync(
+        var response = await new[] { _targets.TomasIphone, _targets.AnnaPixel }.AskAsync(
             title: "Garage door is open",
             message: "The garage door has been open for 15 minutes.",
             actions:
@@ -163,8 +161,7 @@ public sealed class GarageDoorReminderApp
             options: new NotificationOptions
             {
                 Tag = "garage_door_open",
-                Camera = _entities.Camera.Garage,
-                AutoClearOnComplete = true
+                Camera = _entities.Camera.Garage
             },
             timeout: TimeSpan.FromMinutes(10),
             cancellationToken: ct);
@@ -192,32 +189,23 @@ public sealed class GarageDoorReminderApp
 }
 ```
 
-#### Example B: Using HA `notify.*` entities directly (zero extra injections!)
-
-When targeting modern Home Assistant `notify` entities, the app only injects `Entities`:
+#### Example B: Plain messages to any target (zero extra injections for `notify` entities)
 
 ```csharp
 [NetDaemonApp]
-public sealed class DoorbellApp(Entities entities)
+public sealed class DoorbellApp(Entities entities, NotificationTargets targets)
 {
-    public async Task NotifyAsync(CancellationToken ct)
+    public void Notify()
     {
-        // Simple send works with ALL HA notify.* entities (message + title)
-        entities.Notify.TomasPhone.Send(
-            title: "Front door",
-            message: "Someone rang the doorbell.");
+        // Works with every HA notify entity and every legacy notify service: message + title only
+        entities.Notify.KitchenDisplay.Send("Someone rang the doorbell.", "Front door");
+        targets.FamilyPhones.Send("Someone rang the doorbell.");
 
-        // Actionable notifications use the exact same extension methods
-        var response = await entities.Notify.TomasPhone.AskAsync(
-            title: "Front door",
-            message: "Unlock the door?",
-            actions:
-            [
-                NotificationAction.Button(DoorAction.Unlock, "Unlock", authenticationRequired: true),
-                NotificationAction.Button(DoorAction.Ignore, "Ignore")
-            ],
-            timeout: TimeSpan.FromMinutes(2),
-            cancellationToken: ct);
+        // Mixed lists of plain targets work too
+        new INotificationTarget[] { entities.Notify.KitchenDisplay, targets.FamilyPhones }.Send("Doorbell");
+
+        // Options, tags, actions and clearing are Companion App features: this does not compile
+        // entities.Notify.KitchenDisplay.AskAsync(...);
     }
 }
 ```
@@ -296,21 +284,20 @@ _entities.BinarySensor.WasherDoor
     .Subscribe(_ => handle.Clear());
 ```
 
-#### Example E: Tracked (non-actionable) notifications (`SendTracked`)
+#### Example E: Updating and clearing a notification without actions
 
-`SendTracked` sends a plain notification (no buttons) and returns an `INotificationHandle` to update or clear it later.
-The notification always carries a tag: `options.Tag` when supplied, otherwise a generated `nd-…` tag.
+`Send` on a `MobileAppTarget` (or a list of them) always tags the notification (`options.Tag`, or a generated `nd-…` tag) and returns a `NotificationHandle`:
 
 ```csharp
-var handle = _targets.TomasIphone.SendTracked(
+var handle = _targets.TomasIphone.Send(
     title: "Heads up",
     message: "The garage door is still open",
     options: new NotificationOptions { Tag = "garage_door_open", Channel = "garage" });
 
-// Detect the user swiping the notification away
+// Detect the user swiping the notification away (Android)
 handle.Cleared.Subscribe(c => _logger.LogDebug("Garage notification dismissed on {Target}", c.RespondedTarget?.DisplayName));
 
-// Later: replace it in place, or remove it
+// Later: replace it in place (the channel is kept), or remove it
 handle.Update("The garage door is closed");
 handle.Clear();
 ```
@@ -322,7 +309,7 @@ A fixed `Tag` remains the right choice when a notification must also be cleared 
 ```csharp
 public sealed partial class NotificationTargets
 {
-    public IReadOnlyList<NotificationTarget> Parents => [TomasIphone, AnnaPixel];
+    public IReadOnlyList<MobileAppTarget> Parents => [TomasIphone, AnnaPixel];
 }
 ```
 
@@ -334,212 +321,144 @@ public sealed partial class NotificationTargets
 
 | Package | Additions | Rationale |
 | --- | --- | --- |
-| `NetDaemon.HassModel` | `INotifyEntityCore` in `NetDaemon.HassModel.Entities` (`CoreInterfaces.cs`), plus new sub-namespace `NetDaemon.HassModel.Notifications` containing `INotificationTarget`, `NotificationTarget`, `NotificationTargetExtensions`, `INotificationService`, `INotificationHandle`, `INotificationHandle<TAction>`, `NotificationAction`, `NotificationOptions`, `NotificationResponse<TAction>`, `NotificationCleared`, `NotificationOutcome`, and internal `NotificationService`. | Zero external NuGet dependencies; mirrors `ITriggerManager` and `IHaRegistry`; unifies modern `notify` entities and legacy `notify.*` services under one API without extra package installation or version drift. |
+| `NetDaemon.HassModel` | `INotifyEntityCore` in `NetDaemon.HassModel.Entities` (`CoreInterfaces.cs`), plus new sub-namespace `NetDaemon.HassModel.Notifications` containing `INotificationTarget`, `NotificationTarget`, `MobileAppTarget`, `NotificationTargetExtensions`, `NotificationHandle`, `NotificationHandle<TAction>`, `NotificationAction`, `NotificationOptions`, `NotificationResponse<TAction>`, `NotificationCleared`, `NotificationOutcome`, and internal `NotificationPayloadBuilder` and `NotificationEvents`. | Zero external NuGet dependencies; unifies `notify` entities and legacy `notify.*` services under one API without extra package installation or version drift. |
 | `NetDaemon.HassModel.CodeGenerator` | `NotificationTargetsGenerator` + registration in `HelpersGenerator`. (`NotifyEntity` automatically picks up `INotifyEntityCore` via existing `EntityDomainMetadata`.) | Generates `NotificationTargets` from legacy `notify.*` service metadata while `EntitiesGenerator` automatically emits `NotifyEntity : ..., INotifyEntityCore`. |
 
-### 2. Unified `INotificationTarget` Abstraction
+The code is split by responsibility:
+
+| Layer | Types | Responsibility |
+| --- | --- | --- |
+| Targets (public) | `INotificationTarget`, `NotificationTarget`, `MobileAppTarget`, `INotifyEntityCore` | What a target is and how to call Home Assistant for it. No send/ask/clear logic. |
+| API (public, static) | `NotificationTargetExtensions` | Every user-facing operation, for a single target and for a list. Single-target overloads delegate to the list overloads, which hold the implementation. |
+| Handles (public classes, internal constructors) | `NotificationHandle`, `NotificationHandle<TAction>` | The state of one sent notification (targets, tag, correlation ID, options, actions) and its event streams, `Update`, `Clear` and `WaitForResponseAsync`. |
+| Internal helpers (static) | `NotificationPayloadBuilder`, `NotificationEvents` | Building service payloads and Companion App `data`; parsing and filtering notification events and resolving the responding target. |
+| Data (public records) | `NotificationOptions`, `NotificationAction*`, `NotificationResponse<TAction>`, `NotificationCleared`, `NotificationOutcome` | Plain data, no behaviour. |
+
+There is no service object: nothing is registered in DI and nothing is stored between calls.
+
+### 2. Targets
 
 ```csharp
 namespace NetDaemon.HassModel.Notifications;
 
-/// <summary>
-/// Represents any Home Assistant notification target, whether a modern notify.* entity
-/// (invoked via notify.send_message) or a legacy notify.* service (e.g. notify.mobile_app_*).
-/// </summary>
+/// <summary>Any notify target that can show a plain message.</summary>
 public interface INotificationTarget
 {
-    /// <summary>The Home Assistant context associated with this target.</summary>
     IHaContext HaContext { get; }
-
-    /// <summary>Stable identifier used for target equality and responder correlation.</summary>
     string TargetId { get; }
-
-    /// <summary>Optional human-friendly display name.</summary>
     string? DisplayName => null;
 
-    /// <summary>Dispatches a notification payload to this target in Home Assistant.</summary>
-    void DispatchNotification(string message, string? title, object? data);
+    /// <summary>Sends a plain notification (message and title only).</summary>
+    void DispatchNotification(string message, string? title);
+}
+
+/// <summary>A legacy notify.* service that is not a Companion App (notify group, Telegram, SMTP, …).</summary>
+public sealed record NotificationTarget(IHaContext HaContext, string ServiceName, string? DisplayName = null) : INotificationTarget;
+
+/// <summary>A Companion App notify service (notify.mobile_app_*): supports data, tags, actions and clearing.</summary>
+public sealed record MobileAppTarget(IHaContext HaContext, string ServiceName, string? DisplayName = null) : INotificationTarget
+{
+    internal void DispatchNotification(string message, string? title, IReadOnlyDictionary<string, object?>? data);
 }
 ```
 
-#### Implementation 1: Modern HA `notify.*` entities (`INotifyEntityCore`)
+Both records compare `ServiceName` case-insensitively. A notify group that only forwards to Companion Apps also accepts the Companion App payload and can be wrapped in a `MobileAppTarget` by hand; the responding device is then not resolved to a target.
+
+`notify` entities implement only the plain message:
 
 ```csharp
 namespace NetDaemon.HassModel.Entities;
 
-/// <summary>Core interface for notify entities</summary>
 public interface INotifyEntityCore : IEntityCore, INotificationTarget
 {
     string INotificationTarget.TargetId => EntityId;
 
     string? INotificationTarget.DisplayName => HaContext.GetState(EntityId)?.Attributes?.GetValueOrDefault("friendly_name")?.ToString();
 
-    void INotificationTarget.DispatchNotification(string message, string? title, object? data)
+    void INotificationTarget.DispatchNotification(string message, string? title)
     {
-        // Only include optional fields when supplied so simple Send() works across
-        // all Home Assistant notify.* entities regardless of integration capabilities.
-        var payload = NotificationPayloadBuilder.BuildEntityServicePayload(message, title, data);
+        // notify.send_message only accepts message and title
+        var payload = NotificationPayloadBuilder.BuildServicePayload(message, title, data: null);
         HaContext.CallService("notify", "send_message", ServiceTarget.FromEntity(EntityId), payload);
     }
 }
 ```
 
-> **HA `notify.send_message` compatibility note:** In Home Assistant, all `notify.*` entities support `message` and `title`, while integration-specific `data` fields (such as Companion App `actions`, `tag`, `image`) are only accepted by integrations that support them. Omitting `data` when null/empty guarantees that `_entities.Notify.AnyEntity.Send("Hello", "Title")` works with every `notify` entity today, while automatically supporting full actionable payloads as `mobile_app` and other integrations adopt `notify` entities.
-
-#### Implementation 2: Legacy `notify.*` services (`NotificationTarget`)
-
-```csharp
-namespace NetDaemon.HassModel.Notifications;
-
-public sealed record NotificationTarget(
-    IHaContext HaContext,
-    string ServiceName,
-    string? DisplayName = null) : INotificationTarget
-{
-    public string TargetId => $"notify.{ServiceName}";
-
-    public bool Equals(NotificationTarget? other) =>
-        other is not null &&
-        string.Equals(ServiceName, other.ServiceName, StringComparison.OrdinalIgnoreCase);
-
-    public override int GetHashCode() =>
-        StringComparer.OrdinalIgnoreCase.GetHashCode(ServiceName);
-
-    public void DispatchNotification(string message, string? title, object? data)
-    {
-        var payload = NotificationPayloadBuilder.BuildLegacyServicePayload(message, title, data);
-        HaContext.CallService("notify", ServiceName, data: payload);
-    }
-}
-```
-
-### 3. Fluent Extension Methods (`NotificationTargetExtensions`)
-
-Because `Send`, `AskAsync`, `SendActionable`, and `Clear` are extension methods on `INotificationTarget` and `IEnumerable<INotificationTarget>`, they work identically on `NotifyEntity`, `NotificationTarget`, `IEnumerable<NotifyEntity>`, `IEnumerable<NotificationTarget>`, and mixed `IEnumerable<INotificationTarget>`:
+### 3. Extension Methods (`NotificationTargetExtensions`)
 
 ```csharp
 public static class NotificationTargetExtensions
 {
-    // Single target
-    public static void Send(this INotificationTarget target, string message, string? title = null, NotificationOptions? options = null);
-    public static INotificationHandle SendTracked(this INotificationTarget target, string message, string? title = null, NotificationOptions? options = null);
-    public static Task<NotificationResponse<TAction>> AskAsync<TAction>(this INotificationTarget target, string message, IReadOnlyList<NotificationActionItem<TAction>> actions, string? title = null, NotificationOptions? options = null, TimeSpan? timeout = null, CancellationToken cancellationToken = default);
-    public static Task<bool?> AskConfirmationAsync(this INotificationTarget target, string message, string? title = null, string confirmTitle = "Yes", string cancelTitle = "No", NotificationOptions? options = null, TimeSpan? timeout = null, CancellationToken cancellationToken = default);
-    public static INotificationHandle<TAction> SendActionable<TAction>(this INotificationTarget target, string message, IReadOnlyList<NotificationActionItem<TAction>> actions, string? title = null, NotificationOptions? options = null);
-    public static void Clear(this INotificationTarget target, string tag);
+    // Any target: plain message, never any data
+    public static void Send(this INotificationTarget target, string message, string? title = null);
+    public static void Send(this IEnumerable<INotificationTarget> targets, string message, string? title = null);
 
-    // Multiple targets
-    public static void Send(this IEnumerable<INotificationTarget> targets, string message, string? title = null, NotificationOptions? options = null);
-    public static INotificationHandle SendTracked(this IEnumerable<INotificationTarget> targets, string message, string? title = null, NotificationOptions? options = null);
-    public static Task<NotificationResponse<TAction>> AskAsync<TAction>(this IEnumerable<INotificationTarget> targets, string message, IReadOnlyList<NotificationActionItem<TAction>> actions, string? title = null, NotificationOptions? options = null, TimeSpan? timeout = null, CancellationToken cancellationToken = default);
-    public static Task<bool?> AskConfirmationAsync(this IEnumerable<INotificationTarget> targets, string message, string? title = null, string confirmTitle = "Yes", string cancelTitle = "No", NotificationOptions? options = null, TimeSpan? timeout = null, CancellationToken cancellationToken = default);
-    public static INotificationHandle<TAction> SendActionable<TAction>(this IEnumerable<INotificationTarget> targets, string message, IReadOnlyList<NotificationActionItem<TAction>> actions, string? title = null, NotificationOptions? options = null);
-    public static void Clear(this IEnumerable<INotificationTarget> targets, string tag);
-}
-```
+    // Companion Apps: always tagged, returns a handle
+    public static NotificationHandle Send(this MobileAppTarget target, string message, string? title = null, NotificationOptions? options = null);
+    public static NotificationHandle Send(this IEnumerable<MobileAppTarget> targets, string message, string? title = null, NotificationOptions? options = null);
 
-#### A stateless `NotificationService` over `IHaContext`
-`NotificationService` keeps no state between calls: everything it needs comes from the target's `IHaContext` (`CallService`, `Events`, `GetEntityRegistration`, `GetAllEntities`). Therefore:
+    public static NotificationHandle<TAction> SendActionable<TAction>(this MobileAppTarget target, string message, IReadOnlyList<NotificationActionItem<TAction>> actions, string? title = null, NotificationOptions? options = null);
+    public static NotificationHandle<TAction> SendActionable<TAction>(this IEnumerable<MobileAppTarget> targets, /* same */);
 
-1. `NotificationTargetExtensions` simply wraps `target.HaContext` in a new `NotificationService` per call. There is no lookup, cache, or coupling between `IHaContext` implementations and notifications, and the same code path runs in production and against a `Mock<IHaContext>` / `FakeHaContext` in unit tests.
-2. `INotificationService` is registered in `AddScopedHaContext()` as a transient wrapper around the app's `IHaContext`, for apps that prefer injecting it (e.g. to mock it in tests). It behaves exactly like the extension methods; a registered `TimeProvider` and logger are passed in when available.
-
-```csharp
-services.AddTransient<INotificationService>(sp => new NotificationService(
-    sp.GetRequiredService<IHaContext>(),
-    sp.GetService<TimeProvider>(),
-    sp.GetService<ILogger<NotificationService>>()));
-```
-
-### 4. `INotificationService`, `INotificationHandle<TAction>`, and Supporting Types
-
-Every operation on `INotificationService` provides consistent overloads for both single and multiple `INotificationTarget`s:
-
-```csharp
-public interface INotificationService
-{
-    NotificationTarget Target(string serviceName, string? displayName = null);
-
-    void Send(INotificationTarget target, string message, string? title = null, NotificationOptions? options = null);
-    void Send(IEnumerable<INotificationTarget> targets, string message, string? title = null, NotificationOptions? options = null);
-
-    INotificationHandle SendTracked(INotificationTarget target, string message, string? title = null, NotificationOptions? options = null);
-    INotificationHandle SendTracked(IEnumerable<INotificationTarget> targets, string message, string? title = null, NotificationOptions? options = null);
-
-    Task<NotificationResponse<TAction>> AskAsync<TAction>(
-        INotificationTarget target,
+    public static Task<NotificationResponse<TAction>> AskAsync<TAction>(
+        this MobileAppTarget target,
         string message,
         IReadOnlyList<NotificationActionItem<TAction>> actions,
         string? title = null,
         NotificationOptions? options = null,
         TimeSpan? timeout = null,
+        bool autoClear = true,
+        TimeProvider? timeProvider = null,
         CancellationToken cancellationToken = default);
+    public static Task<NotificationResponse<TAction>> AskAsync<TAction>(this IEnumerable<MobileAppTarget> targets, /* same */);
 
-    Task<NotificationResponse<TAction>> AskAsync<TAction>(
-        IEnumerable<INotificationTarget> targets,
-        string message,
-        IReadOnlyList<NotificationActionItem<TAction>> actions,
-        string? title = null,
-        NotificationOptions? options = null,
-        TimeSpan? timeout = null,
-        CancellationToken cancellationToken = default);
-
-    Task<bool?> AskConfirmationAsync(
-        INotificationTarget target,
+    public static Task<bool?> AskConfirmationAsync(
+        this MobileAppTarget target,
         string message,
         string? title = null,
         string confirmTitle = "Yes",
         string cancelTitle = "No",
         NotificationOptions? options = null,
         TimeSpan? timeout = null,
+        bool autoClear = true,
+        TimeProvider? timeProvider = null,
         CancellationToken cancellationToken = default);
+    public static Task<bool?> AskConfirmationAsync(this IEnumerable<MobileAppTarget> targets, /* same */);
 
-    Task<bool?> AskConfirmationAsync(
-        IEnumerable<INotificationTarget> targets,
-        string message,
-        string? title = null,
-        string confirmTitle = "Yes",
-        string cancelTitle = "No",
-        NotificationOptions? options = null,
-        TimeSpan? timeout = null,
-        CancellationToken cancellationToken = default);
+    public static void Clear(this MobileAppTarget target, string tag);
+    public static void Clear(this IEnumerable<MobileAppTarget> targets, string tag);
+}
+```
 
-    INotificationHandle<TAction> SendActionable<TAction>(
-        INotificationTarget target,
-        string message,
-        IReadOnlyList<NotificationActionItem<TAction>> actions,
-        string? title = null,
-        NotificationOptions? options = null);
+C# overload resolution prefers the more specific receiver, so `phone.Send(...)` on a `MobileAppTarget` (or `IEnumerable<MobileAppTarget>`) binds to the overload that returns a handle, and `Send` on any other target (or a mixed `IEnumerable<INotificationTarget>`) binds to the plain overload. Using options, actions or `Clear` on a target that is not a `MobileAppTarget` is a compile error.
 
-    INotificationHandle<TAction> SendActionable<TAction>(
-        IEnumerable<INotificationTarget> targets,
-        string message,
-        IReadOnlyList<NotificationActionItem<TAction>> actions,
-        string? title = null,
-        NotificationOptions? options = null);
+All targets of one call should belong to the same app: the first target's `IHaContext` is used to listen for events. `Send` and `Clear` on an empty list do nothing; the other list overloads throw `ArgumentException`.
 
-    void Clear(INotificationTarget target, string tag);
-    void Clear(IEnumerable<INotificationTarget> targets, string tag);
+`AskAsync` creates the handle, starts waiting **before** sending (so a fast response is never missed), sends, and waits for the first response, timeout, app stop, or cancellation. With `autoClear` (the default) it then clears the notification from the other targets after a response (and also from the responding target when `Sticky` is set), or from all targets after a timeout. Cancelling through the `CancellationToken` throws `OperationCanceledException` and clears nothing.
+
+### 4. Handles and Supporting Types
+
+```csharp
+public class NotificationHandle
+{
+    public string Tag { get; }
+    public IReadOnlyList<MobileAppTarget> Targets { get; }
+    public IObservable<NotificationCleared> Cleared { get; }
+
+    /// <summary>Re-sends in place. Without options, the options of the previous send are kept.</summary>
+    public void Update(string message, string? title = null, NotificationOptions? options = null);
+
+    /// <summary>Sends clear_notification to all targets and completes the handle's streams.</summary>
+    public void Clear();
 }
 
-// Returned by SendTracked; base of the actionable handle.
-public interface INotificationHandle : IDisposable
+public sealed class NotificationHandle<TAction> : NotificationHandle
 {
-    string Tag { get; }
-    IReadOnlyList<INotificationTarget> Targets { get; }
-    IObservable<NotificationCleared> Cleared { get; }
+    public IObservable<NotificationResponse<TAction>> Responses { get; }
 
-    void Update(string message, string? title = null, NotificationOptions? options = null);
-    void Clear();
-}
-
-// Returned by SendActionable.
-public interface INotificationHandle<TAction> : INotificationHandle
-{
-    IObservable<NotificationResponse<TAction>> Responses { get; }
-
-    Task<NotificationResponse<TAction>> WaitForResponseAsync(
+    public Task<NotificationResponse<TAction>> WaitForResponseAsync(
         TimeSpan? timeout = null,
+        TimeProvider? timeProvider = null,
         CancellationToken cancellationToken = default);
 }
 ```
@@ -552,7 +471,7 @@ public enum NotificationOutcome
     ActionSelected,
     Cleared,
     TimedOut,
-    Cancelled
+    Cancelled   // the handle was cleared or the app stopped
 }
 
 public sealed record NotificationResponse<TAction>
@@ -561,7 +480,7 @@ public sealed record NotificationResponse<TAction>
     public TAction? Action { get; init; }
     public string? ReplyText { get; init; }
     public string Tag { get; init; } = string.Empty;
-    public INotificationTarget? RespondedTarget { get; init; }
+    public MobileAppTarget? RespondedTarget { get; init; }
     public string? DeviceId { get; init; }
     public JsonElement? RawEventData { get; init; }
 }
@@ -569,14 +488,14 @@ public sealed record NotificationResponse<TAction>
 public sealed record NotificationCleared
 {
     public string Tag { get; init; } = string.Empty;
-    public INotificationTarget? RespondedTarget { get; init; }
+    public MobileAppTarget? RespondedTarget { get; init; }
     public string? DeviceId { get; init; }
     public JsonElement? RawEventData { get; init; }
 }
 
-public abstract record NotificationActionItem;
+public abstract record NotificationActionItem<TAction>;
 
-public sealed record NotificationAction<TAction> : NotificationActionItem
+public sealed record NotificationAction<TAction> : NotificationActionItem<TAction>
 {
     public required TAction Key { get; init; }
     public required string Title { get; init; }
@@ -588,7 +507,7 @@ public sealed record NotificationAction<TAction> : NotificationActionItem
     public string? Icon { get; init; }
 }
 
-public sealed record NotificationUriAction : NotificationActionItem
+public sealed record NotificationUriAction<TAction> : NotificationActionItem<TAction>
 {
     public required string Title { get; init; }
     public required string Uri { get; init; }
@@ -597,25 +516,9 @@ public sealed record NotificationUriAction : NotificationActionItem
 
 public static class NotificationAction
 {
-    public static NotificationAction<TAction> Button<TAction>(
-        TAction key,
-        string title,
-        bool destructive = false,
-        bool authenticationRequired = false,
-        string? icon = null) => ...;
-
-    public static NotificationAction<TAction> TextInput<TAction>(
-        TAction key,
-        string title,
-        string? placeholder = null,
-        string? submitButtonTitle = null,
-        bool authenticationRequired = false,
-        string? icon = null) => ...;
-
-    public static NotificationUriAction OpenUri(
-        string title,
-        string uri,
-        string? icon = null) => ...;
+    public static NotificationAction<TAction> Button<TAction>(TAction key, string title, bool destructive = false, bool authenticationRequired = false, string? icon = null);
+    public static NotificationAction<TAction> TextInput<TAction>(TAction key, string title, string? placeholder = null, string? submitButtonTitle = null, bool authenticationRequired = false, string? icon = null);
+    public static NotificationUriAction OpenUri(string title, string uri, string? icon = null); // converts implicitly to any NotificationActionItem<TAction>
 }
 ```
 
@@ -624,42 +527,43 @@ public static class NotificationAction
 ```mermaid
 sequenceDiagram
     participant App as NetDaemon App
-    participant Svc as NotificationService (stateless)
+    participant Ext as NotificationTargetExtensions
+    participant Handle as NotificationHandle<TAction>
     participant HA as Home Assistant
     participant PhoneA as Tomas iPhone
     participant PhoneB as Anna Pixel
 
-    App->>Svc: [TomasIphone, AnnaPixel].AskAsync(actions, tag, timeout)
-    Svc->>Svc: Generate correlationId & wire action IDs, create handle
-    Svc->>HA: Subscribe to notification events (shared, ref-counted)
-    Svc->>HA: DispatchNotification(PhoneA) -> notify.* or notify.send_message
-    Svc->>HA: DispatchNotification(PhoneB) -> notify.* or notify.send_message
+    App->>Ext: [TomasIphone, AnnaPixel].AskAsync(actions, tag, timeout)
+    Ext->>Handle: Create (correlationId, tag, wire action IDs)
+    Ext->>Handle: WaitForResponseAsync (subscribes to IHaContext.Events)
+    Ext->>HA: notify.mobile_app_tomas_iphone (data: tag, nd_correlation_id, actions)
+    Ext->>HA: notify.mobile_app_anna_pixel (same data)
     HA-->>PhoneA: Push notification
     HA-->>PhoneB: Push notification
     PhoneA-->>HA: Tap "Close now"
-    HA-->>Svc: Event: mobile_app_notification_action (action, tag, device_id)
-    Svc->>Svc: Handle filters on correlationId & maps wire ID -> GarageDoorAction.Close
-    Svc->>HA: DispatchNotification(PhoneB, "clear_notification", tag)
-    Svc-->>App: NotificationResponse(ActionSelected, Close, RespondedTarget=TomasIphone)
+    HA-->>Handle: Event: mobile_app_notification_action (action, tag, device_id)
+    Handle->>Handle: Filter on correlationId, map wire ID -> GarageDoorAction.Close
+    Ext->>HA: notify.mobile_app_anna_pixel ("clear_notification", tag)
+    Ext-->>App: NotificationResponse(ActionSelected, Close, RespondedTarget=TomasIphone)
 ```
 
 #### Wire-Format Details & iOS/Android Compatibility
-1. **Correlation Tag**:
-   - Every actionable and tracked notification is guaranteed to have a `tag`. If `options.Tag` is omitted, the service generates `nd-{correlationId}`. Both also carry `nd_correlation_id`, so action and dismissal events from an older notification that used the same tag are ignored.
-   - A plain `Send` never adds a tag or any other `data` the caller did not ask for (see Decision 5).
-   - Sending a new notification with a `tag` that an older handle uses replaces it on the device but does not complete the older handle (see Decision 7). Avoid reusing an explicit tag while an older `AskAsync` with that tag is still waiting: when it times out, its `AutoClearOnComplete` clear would remove the newer notification. Cancel it first, or use a different tag.
+1. **Tag and correlation ID**:
+   - Every notification sent to a `MobileAppTarget` has a `tag`: `options.Tag`, or `nd-{correlationId}` when omitted. It also carries `nd_correlation_id`, a value unique to the handle, so action and dismissal events of an older notification that used the same tag are ignored.
+   - A plain `Send` to any other target never adds a tag or any `data`.
+   - Sending a new notification with a `tag` that an older handle uses replaces it on the device but does not complete the older handle (see Decision 7). Avoid reusing an explicit tag while an older `AskAsync` with that tag is still waiting: when it times out, its auto-clear would remove the newer notification. Cancel it first, or use a different tag.
 2. **Action ID Encoding**:
    - Standard button actions are encoded as `nd:{correlationId}:{index}` on the wire, preventing collisions across apps and removing string-length/character restrictions on user action keys.
    - **Text Input actions**:
      - On Android, inline reply requires `action: "REPLY"`. On iOS, `behavior: "textInput"` works with both `"REPLY"` and custom IDs.
      - When a notification contains a single `TextInput` action, the serializer emits `action: "REPLY"` **and** `behavior: "textInput"` (along with `textInputPlaceholder` and `textInputButtonTitle`). When `mobile_app_notification_action` arrives with `action == "REPLY"`, the handle with that exact `tag` (and matching `nd_correlation_id`) maps it back to the user's typed `TAction` key + `reply_text`.
-     - If a user registers more than one `TextInput` action on a single notification, the serializer falls back to unique `nd:{correlationId}:{index}` IDs with `behavior: "textInput"` and logs a warning that multiple text inputs are iOS-only.
+     - With more than one `TextInput` action (iOS only), the serializer falls back to unique `nd:{correlationId}:{index}` IDs with `behavior: "textInput"`. `NotificationAction.TextInput` documents that Android supports only one.
    - **URI actions**:
      - Serialized with `action: "URI"` and `uri: action.Uri`, which works on both Android and iOS.
 3. **Camera & Media Attachments**:
-   - When `options.Camera` (`ICameraEntityCore` / `Entity` from `camera.*`) is supplied, the serializer populates:
+   - When `options.Camera` (`ICameraEntityCore`) is supplied, the serializer populates:
      - `entity_id`: `camera.EntityId` (used by iOS Companion App for live preview).
-     - `image`: `"/api/camera_proxy/{camera.EntityId}"` (used by Android and as fallback snapshot).
+     - `image`: `"/api/camera_proxy/{camera.EntityId}"` (used by Android and as fallback snapshot), unless `ImageUrl` is set.
 4. **Critical Alerts & Urgency**:
    - When `options.Critical == true`, the serializer emits cross-platform urgency fields:
      - Android: `ttl: 0`, `priority: "high"`, `channel: options.Channel ?? "alarm_stream"`
@@ -667,24 +571,24 @@ sequenceDiagram
 5. **Escape Hatch (`AdditionalData`)**:
    - `NotificationOptions.AdditionalData` (`IDictionary<string, object?>?`) is merged last into the `data` dictionary so users are never blocked by newly added Companion App fields (e.g., `car_ui`, `vibrationPattern`, `ledColor`, `apns_headers`).
 6. **Responder Target Resolution**:
-   - `mobile_app_notification_action` includes `device_id` (and `tag`). For multi-target notifications, `NotificationService` resolves `device_id` to the matching `INotificationTarget` to populate `RespondedTarget` and avoid redundantly clearing the device that already tapped the button (unless `Sticky == true`). `notify` entities are matched through `IHaContext.GetEntityRegistration(entityId).Device`; legacy `notify.mobile_app_<slug>` targets are matched by the device's name, found through any entity registered on that device (`IHaContext.GetAllEntities()`), which only runs for multi-target responses.
+   - `mobile_app_notification_action` includes `device_id` (and `tag`). With a single target, that target is the responder. With several, the device is looked up through any entity registered on it (`IHaContext.GetAllEntities()`), and its name is matched to the `notify.mobile_app_<slug of device name>` service the Companion App registered. This populates `RespondedTarget` and avoids redundantly clearing the device that already tapped the button (unless `Sticky == true`).
 
 ### 6. App Lifecycle & Zero Overhead
 
-- **No state in the service**: `NotificationService` only wraps an `IHaContext`; nothing about notifications is stored in the app scope, in `IHaContext`, or statically. Apps that never use notifications allocate nothing and create zero event subscriptions.
-- **No handle registry**: Each handle holds its own tag, correlation ID, targets and action map, and its `Responses`/`Cleared` streams subscribe to `IHaContext.Events` only while subscribed. Consequences:
-  - A handle nobody observes is garbage collected as soon as the caller drops it; sending many tracked or actionable notifications without clearing them does not accumulate state.
+- **No state outside the handles**: Nothing about notifications is stored in DI, the app scope, `IHaContext`, or statically. Apps that never use notifications allocate nothing and create zero event subscriptions.
+- **No handle registry**: Each handle holds its own tag, correlation ID, targets, options and action map, and its `Responses`/`Cleared` streams subscribe to `IHaContext.Events` only while subscribed. Consequences:
+  - A handle nobody observes is garbage collected as soon as the caller drops it; sending many notifications without clearing them does not accumulate state.
   - `IHaContext.Events` is only subscribed while a handle stream is observed (e.g. during an `AskAsync`).
-  - An observed handle keeps working even if the caller drops the handle variable: the subscription, not the handle, defines the lifetime, as with any Rx stream. Unsubscribe (or `Clear`/`Dispose` the handle) to stop.
-  - `AskAsync` subscribes before it dispatches, so it never misses a fast response.
+  - An observed handle keeps working even if the caller drops the handle variable: the subscription, not the handle, defines the lifetime, as with any Rx stream. Dispose the subscription (or `Clear` the handle) to stop.
   - GC-based cleanup (finalizers or weak references to handles) was rejected: a handle that is still being observed could be collected and silently stop delivering responses.
-- **App stop**: When an app is disabled, reloaded, or disposed, its app-scoped `IHaContext.Events` stream completes. That completes all handle streams, and pending `AskAsync` tasks return `NotificationOutcome.Cancelled` (or throw `OperationCanceledException` when triggered by the caller's `CancellationToken`). Notifications are **not** cleared on app stop (see Decision 1); an app that wants that implements `IAsyncDisposable` and calls `handle.Clear()` or `target.Clear(tag)` in `DisposeAsync`.
-- Timeouts use .NET's `TimeProvider` (passed from DI when `INotificationService` is injected, otherwise `TimeProvider.System`), enabling deterministic, instant timeout testing with `FakeTimeProvider`.
+- **Handles are not `IDisposable`**: there is nothing to release that the subscription does not already own, and `phone.Send(...)` returns a handle that is usually ignored; a disposable return value would make analyzers (CA2000) flag every plain send.
+- **App stop**: When an app is disabled, reloaded, or disposed, its app-scoped `IHaContext.Events` stream completes. That completes all handle streams, and pending waits return `NotificationOutcome.Cancelled`. Notifications are **not** cleared on app stop (see Decision 1); an app that wants that implements `IAsyncDisposable` and calls `handle.Clear()` or `target.Clear(tag)` in `DisposeAsync`.
+- **Timeouts** use .NET's `TimeProvider`: `TimeProvider.System` by default, or the optional `timeProvider` argument of `AskAsync`, `AskConfirmationAsync` and `WaitForResponseAsync` (e.g. `FakeTimeProvider` in tests).
 
 ### 7. Backwards Compatibility
 
 1. **Existing apps updating NuGet packages without re-running `nd-codegen`**:
-   - **100% compatible.** `IHaContext`, `Entity`, `IHaRegistry`, `Entities`, and `Services` are not modified.
+   - **100% compatible.** `IHaContext`, `Entity`, `IHaRegistry`, `Entities`, and `Services` are not modified, and nothing is added to DI.
    - Zero runtime overhead for apps that do not use notifications.
 2. **Existing apps re-running `nd-codegen`**:
    - All existing `Services.Notify.*` methods remain completely untouched.
@@ -702,38 +606,24 @@ sequenceDiagram
 2. **`NotificationTargets` (`NotificationTargetsGenerator`)**:
    - Inspects `HassServiceDomain` where `Domain == "notify"`.
    - Filters out non-target helper services (`persistent_notification`, `send_message`).
-   - Distinguishes Mobile App targets (`service.StartsWith("mobile_app_", StringComparison.OrdinalIgnoreCase)`):
-     - Property name strips the `mobile_app_` prefix and converts via `NamingHelper` (e.g., `mobile_app_tomas_iphone` -> `TomasIphone`), resolving naming collisions cleanly (e.g., appending `MobileApp` if a notify group shares the same name).
-     - Populates `MobileApps` collection with all `mobile_app_*` targets.
-   - Also generates properties for other `notify.*` services (such as notify groups like `notify.family_phones` -> `FamilyPhones`).
-   - Emits `public sealed partial class NotificationTargets(IHaContext haContext)` (no `INotificationTargets` interface).
+   - Companion App services (`service.StartsWith("mobile_app_", StringComparison.OrdinalIgnoreCase)`) become `MobileAppTarget` properties:
+     - Property name strips the `mobile_app_` prefix and converts via `NamingHelper` (e.g., `mobile_app_tomas_iphone` -> `TomasIphone`), resolving naming collisions cleanly (e.g., keeping the `MobileApp` prefix if a notify group shares the same name).
+     - Populates the `MobileApps` collection (`IReadOnlyList<MobileAppTarget>`) with all of them.
+   - Other `notify.*` services (such as notify groups like `notify.family_phones` -> `FamilyPhones`) become `NotificationTarget` properties.
+   - Emits `public sealed partial class NotificationTargets` with an injected `IHaContext` (no `INotificationTargets` interface).
    - Registers `serviceCollection.AddTransient<NotificationTargets>();` in `HelpersGenerator.BuildAddHomeAssistantGenerated(...)`.
 
 ### 9. Testing Strategy
 
-Apps can be tested cleanly at **either** level:
+Apps are tested end-to-end against a `FakeHaContext` / `Mock<IHaContext>`, the same way as entity and service calls: capture the `CallService("notify", ...)` call, read the generated `tag`, `nd_correlation_id` and wire `action` ID from its data, emit a `mobile_app_notification_action` event on `Events`, and verify the app's resulting service calls. Timeouts are made deterministic by passing a `FakeTimeProvider` as `timeProvider`.
 
-1. **Direct `INotificationService` mocking** (when injecting `INotificationService`):
-   ```csharp
-   var fakeNotifications = Substitute.For<INotificationService>();
-   fakeNotifications
-       .AskAsync<GarageDoorAction>(...)
-       .Returns(new NotificationResponse<GarageDoorAction>
-       {
-           Outcome = NotificationOutcome.ActionSelected,
-           Action = GarageDoorAction.Close
-       });
-   ```
-2. **End-to-end against `FakeHaContext` / `Mock<IHaContext>`** (works identically for `entities.Notify.TomasPhone.AskAsync(...)` and `targets.TomasIphone.AskAsync(...)`):
-   - `FakeHaContext` captures the `CallService("notify", ...)` call, extracts the generated `tag` and wire `action` ID, emits a `mobile_app_notification_action` event on `Events`, and verifies the app's resulting service calls.
-
-Internal tests in `NetDaemon.HassModel.Tests` will verify:
-- Both `INotifyEntityCore` (`notify.send_message` with and without `data`) and `NotificationTarget` (`notify.<service>`) dispatch paths.
+Internal tests in `NetDaemon.HassModel.Tests` verify:
+- Plain sends to `notify` entities (`notify.send_message`), legacy services and mixed lists carry no `data`.
 - Wire payload serialization for iOS/Android (buttons, single/multiple text inputs, URI, camera entity, critical alerts, `AdditionalData` merge).
-- Correlation across concurrent prompts, reused tags (each handle only receives events with its own correlation ID), `mobile_app_notification_cleared`, timeout via `FakeTimeProvider`, multi-target `clear_notification` and responder resolution through `IHaContext`, mixed entity + legacy service broadcasts, and app stop (completing `IHaContext.Events`).
-- `SendTracked`: generated vs explicit tags, `Update` keeping tag and correlation ID, `Cleared` emitting only for matching correlation IDs, reused tags, and multi-target dispatch and clear.
-- Handle lifetime: unobserved handles are garbage collected, `IHaContext.Events` is only subscribed while a handle is observed, observed handles keep working after the caller drops them, closed handles complete immediately, and `AskAsync` catches responses emitted during dispatch.
-- `NotificationTargetsGenerator` output (prefix stripping, collision handling, `AddHomeAssistantGenerated` registration) and `NotifyEntity` implementing `INotifyEntityCore`.
+- `Send` on Companion Apps: generated vs explicit tags, `Update` keeping tag, correlation ID and options (and new options replacing them), `Cleared` emitting only for matching correlation IDs, reused tags, multi-target dispatch and clear.
+- `AskAsync`: correlation across concurrent prompts and across apps, reused tags, `mobile_app_notification_cleared`, timeout via `FakeTimeProvider`, `autoClear`, sticky, responder resolution through `IHaContext`, cancellation, and app stop (completing `IHaContext.Events`).
+- Handle lifetime: unobserved handles are garbage collected, `IHaContext.Events` is only subscribed while a handle is observed, observed handles keep working after the caller drops them, cleared handles complete immediately, and `AskAsync` catches responses emitted while sending.
+- `NotificationTargetsGenerator` output (`MobileAppTarget` vs `NotificationTarget`, prefix stripping, collision handling, `AddHomeAssistantGenerated` registration), `NotifyEntity` implementing `INotifyEntityCore`, and a sample app using the generated targets compiling and running.
 
 ---
 
@@ -743,25 +633,31 @@ Internal tests in `NetDaemon.HassModel.Tests` will verify:
 - **Pros:** Keeps `NetDaemon.HassModel` strictly limited to generic HA concepts; isolates Companion App payload evolution in an opt-in package.
 - **Cons:**
   - Adds a new NuGet package to version, publish, document, and wire into templates even though it has **zero** external dependencies.
-  - Prevents `INotifyEntityCore` / `NotifyEntity` and `HomeAssistantGenerated.cs` from exposing fluent notification methods without forcing every user to install an extra extension package.
+  - Prevents `INotifyEntityCore` / `NotifyEntity` from exposing notification methods without forcing every user to install an extra package.
 - **Why not chosen:** Unnecessary package friction and prevents seamless integration with `NotifyEntity`.
 
 ### Option B: Generate actionable methods directly on `Services.Notify`
 - **Pros:** No new `NotificationTargets` class in `HomeAssistantGenerated.cs`.
 - **Cons:**
-  - Mixes raw 1:1 Home Assistant service wrappers (`Services`) with stateful event correlation.
+  - Mixes raw 1:1 Home Assistant service wrappers (`Services`) with event correlation.
   - Awkward API for multi-device broadcasts and cannot unify with `NotifyEntity`.
 - **Why not chosen:** Breaks the clean separation of `Services` and prevents unifying legacy services with HA `notify` entities.
 
 ### Option C: Support only legacy `notify.mobile_app_*` services and defer HA `notify` entities
 - **Pros:** Smaller initial scope.
-- **Cons:**
-  - Forces either breaking changes or a duplicate API later when Home Assistant completes its migration from `notify.*` services to `notify.*` entities.
-- **Why not chosen:** Introducing the unified `INotificationTarget` interface + `INotifyEntityCore` now costs almost nothing and avoids future API fragmentation.
+- **Cons:** Forces a duplicate API later when Home Assistant completes its migration from `notify.*` services to `notify.*` entities.
+- **Why not chosen:** Introducing `INotificationTarget` + `INotifyEntityCore` for plain messages now costs almost nothing and avoids future API fragmentation.
 
-### Option D: Unified `INotificationTarget` (`INotifyEntityCore` + `NotificationTarget`) in `NetDaemon.HassModel.Notifications` _(Chosen)_
-- **Pros:** Zero extra NuGet packages or host setup, zero extra injections when using HA `notify` entities, fluent `AskAsync`/`SendActionable`/`Send`/`Clear` across both entities and legacy services, no unnecessary `INotificationTargets` interface, and 100% backwards compatibility.
-- **Cons:** Adds Companion App-specific serialization logic into `NetDaemon.HassModel`, which must stay stable across releases.
+### Option D: All operations on every `INotificationTarget`, plus an injectable `INotificationService` _(previous version of this ADR)_
+- Every target accepted options, tags, actions and `Clear`; a stateless `NotificationService` implemented them, exposed both as `INotificationService` (registered in `AddScopedHaContext`) and through extension methods that created a service per call; handles were interfaces (`INotificationHandle`, `INotificationHandle<TAction>`) so the service could be mocked or reimplemented; button-less notifications with a handle needed a separate `SendTracked`.
+- **Why not chosen:**
+  - Options, tags, actions and `clear_notification` compiled on `notify` entities and non-Companion-App services but failed (or showed the literal text `clear_notification`) at runtime.
+  - Once the service kept no state, it was a third copy of the same API (interface, extension methods, implementation) that only added an injection point for `TimeProvider` and logging; apps already test notifications by mocking `IHaContext`.
+  - `SendTracked` existed only because `Send` could not safely add a tag on every target, which the target split solves.
+
+### Option E: Separate target types with extension methods only _(Chosen)_
+- **Pros:** Unsupported calls do not compile; one implementation of each operation; no DI registration or state; `Send` returns a handle where that is possible; handles are concrete types that are easy to discover.
+- **Cons:** A notify group of phones is a plain `NotificationTarget` (use a list of `MobileAppTarget`s instead, which also resolves the responding device); `TimeProvider` is passed per call instead of injected; there is no service interface to decorate.
 
 ---
 
@@ -769,24 +665,27 @@ Internal tests in `NetDaemon.HassModel.Tests` will verify:
 
 ### Positive
 - Eliminates ~30–50 lines of error-prone boilerplate per actionable notification flow.
-- Future-proofs NetDaemon for Home Assistant's migration toward `notify.*` entities while fully supporting today's `notify.mobile_app_*` services.
-- Works out of the box with zero extra NuGet packages or `Program.cs` changes.
+- Calls Home Assistant would reject (data on `notify.send_message`, `clear_notification` on a Telegram service) are compile errors instead of runtime errors.
+- Works out of the box with zero extra NuGet packages, DI registrations or `Program.cs` changes.
 - Prevents action ID collisions and leaked event subscriptions across apps.
 - Makes multi-device actionable prompts with automatic cross-device dismissal effortless.
 - Preserves 100% backwards compatibility with all existing apps, tests, and `Services.Notify.*` calls.
 
 ### Negative / Trade-offs
 - `NetDaemon.HassModel` takes on responsibility for Companion App notification payload conventions; platform changes must be tracked cleanly (mitigated by `AdditionalData`).
+- If the Companion App starts offering `notify` entities that accept `data`, they need to be added as an additional Companion App target kind.
 - Pending `AskAsync` calls do not survive a full NetDaemon container/add-on restart (if a user taps a button after a restart, no handler will be waiting in memory).
 
 ---
 
 ## Decisions Made on Open Questions
 
-1. **No automatic clearing on app stop (`ClearOnAppStop` removed):** An earlier version offered an opt-in `ClearOnAppStop` option. It was removed: apps also stop on deploys, configuration reloads and Home Assistant reconnects, which would remove notifications the user has not read yet; it is not reliable (a crash or killed process clears nothing); and it was the main reason the service needed per-app state. Apps that want it implement `IAsyncDisposable` and clear their own notifications in `DisposeAsync`, which is explicit and visible.
-2. **Built-in `YesNo` convenience overload:** Included as `AskConfirmationAsync(...) -> Task<bool?>` on both `INotificationService` and `NotificationTargetExtensions` (single and multi-target), returning `true` for confirm, `false` for cancel, and `null` for cleared/timed-out/cancelled.
+1. **No automatic clearing on app stop:** An earlier version offered an opt-in `ClearOnAppStop` option. It was removed: apps also stop on deploys, configuration reloads and Home Assistant reconnects, which would remove notifications the user has not read yet; it is not reliable (a crash or killed process clears nothing); and it required per-app state. Apps that want it implement `IAsyncDisposable` and clear their own notifications in `DisposeAsync`, which is explicit and visible.
+2. **Built-in `YesNo` convenience overload:** Included as `AskConfirmationAsync(...) -> Task<bool?>` (single and multi-target), returning `true` for confirm, `false` for cancel, and `null` for cleared/timed-out/cancelled.
 3. **Empty `NotificationTargets` generation:** Always generated (with `MobileApps => []` when no legacy `notify.*` services exist) so `AddHomeAssistantGenerated()` stays predictable.
 4. **Handling responses after NetDaemon restart:** Deferred to a future follow-up ADR (`OnAction(string actionId)` stateless registration).
-5. **Handles for non-actionable notifications: `SendTracked` instead of `Send` returning a handle.** A handle is only useful when the notification has a tag. Making `Send` return a handle would mean generating a tag when the caller gave none, which adds a `data` payload to every plain `Send`. That breaks the guarantee that `Send` works on every target: `notify.send_message` on `notify` entities accepts only `message` and `title`, and non-Companion-App legacy services (telegram, smtp, …) interpret `data` in their own way. Alternatives were considered and rejected: generating tags only for `mobile_app_*` targets (behaviour depends on target type) and a nullable `Tag` whose `Clear()` throws (fails at runtime). So `Send` stays fire-and-forget (`void`, payload exactly as requested) and `SendTracked` always tags and returns an `INotificationHandle`; the return type tells the caller which contract they get. `SendActionable` was not reused because a notification without buttons is not actionable.
-6. **Handles are interfaces, not classes.** `INotificationService` is an interface so it can be mocked, decorated, or reimplemented. Its return types must therefore be creatable outside NetDaemon too: a sealed handle class with an internal constructor would make `SendTracked`/`SendActionable` impossible to implement in a mock, fake, or decorator. Data types stay records (`NotificationResponse<TAction>`, `NotificationCleared`, `NotificationOptions`) because they carry no behaviour and can be constructed directly. Rule of thumb for this namespace: interfaces for things with several implementations (`INotificationTarget`), injected services (`INotificationService`), and behavioural types those services return (the handles); records for data.
-7. **Stateless service, no same-tag superseding.** An earlier version kept per-app state in the service: a registry of handles, a `ClearOnAppStop` list, and a signal that completed older handles when a notification with the same tag was sent. Reaching that per-app service from the extension methods required `AppScopedHaContextProvider` to expose it through an internal interface, plus a static `ConditionalWeakTable` fallback for other `IHaContext` implementations (mocks). That made object lifetimes hard to follow and coupled `IHaContext` to notifications. Without `ClearOnAppStop` (Decision 1), superseding was the only remaining reason for state, and it only matters when an app reuses an explicit tag while an older `AskAsync` with that tag is still waiting (generated tags never collide, and superseding never worked across apps anyway). Correlation IDs already keep events of the older and newer notification apart, so the service was made stateless and that narrow case is documented instead: cancel the older `AskAsync` or use a different tag.
+5. **Companion App targets are their own type, and `Send` on them returns a handle.** Tags, actions, options and `clear_notification` only work on Companion App services; `notify.send_message` accepts only `message` and `title`, and other legacy services interpret `data` in their own way. Making `MobileAppTarget` a separate type turns that into a compile-time rule instead of documentation, and the code generator already knows which services are Companion Apps. It also removes the reason for a separate `SendTracked`: on a `MobileAppTarget`, `Send` can always add a tag and return a handle, while `Send` on any other target stays `void` and sends exactly `message` and `title`. `SendActionable` remains separate because a notification with actions has a typed handle.
+6. **No service object; handles are classes.** All operations are extension methods on the targets, with the single-target overloads delegating to the list overloads. With no state, an injectable `INotificationService` would only duplicate the API; apps test notifications through `IHaContext` like everything else. Without a service interface to reimplement, the handles no longer need to be interfaces either: `NotificationHandle` and `NotificationHandle<TAction>` are public classes with internal constructors. Data types stay records.
+7. **No same-tag superseding.** An earlier version completed older handles when a notification with the same tag was sent, which required per-app state. It only matters when an app reuses an explicit tag while an older `AskAsync` with that tag is still waiting (generated tags never collide, and it never worked across apps). Correlation IDs already keep events of the older and newer notification apart, so that narrow case is documented instead: cancel the older `AskAsync` or use a different tag.
+8. **`TimeProvider` as an optional parameter.** Without a service there is no DI injection point for a clock. `AskAsync`, `AskConfirmationAsync` and `WaitForResponseAsync` take an optional `timeProvider` (default `TimeProvider.System`), which keeps timeout tests deterministic without hidden configurable state. Testing through a `CancellationToken` was rejected as the only option because it yields `OperationCanceledException` instead of `NotificationOutcome.TimedOut`.
+9. **`Update` keeps the options.** A handle remembers the options of the last send, so `handle.Update("…")` keeps the channel, priority, icon and other `data`; passing new options replaces them for this and later updates. The tag is always the handle's tag.

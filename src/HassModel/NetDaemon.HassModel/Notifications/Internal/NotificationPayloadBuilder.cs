@@ -1,12 +1,15 @@
 namespace NetDaemon.HassModel.Notifications.Internal;
 
-internal sealed record BuiltActionablePayload<TAction>(
-    string Tag,
+/// <summary>
+/// The Companion App <c>data</c> payload of an actionable notification, plus the mapping from wire action IDs back to action keys.
+/// </summary>
+internal sealed record ActionablePayload<TAction>(
     Dictionary<string, object?> Data,
-    Dictionary<string, TAction> ActionMap,
-    bool HasSingleTextInput,
-    TAction? SingleTextInputKey);
+    Dictionary<string, TAction> ActionMap);
 
+/// <summary>
+/// Builds Home Assistant notify service payloads.
+/// </summary>
 internal static class NotificationPayloadBuilder
 {
     public const string ClearNotificationMessage = "clear_notification";
@@ -14,7 +17,11 @@ internal static class NotificationPayloadBuilder
     public const string UriActionId = "URI";
     public const string CorrelationIdField = "nd_correlation_id";
 
-    public static Dictionary<string, object?> BuildLegacyServicePayload(string message, string? title, object? data)
+    /// <summary>
+    /// Builds the service data for a notify service or <c>notify.send_message</c>. <c>title</c> and <c>data</c> are only
+    /// added when present, so a plain message works with every notify target.
+    /// </summary>
+    public static Dictionary<string, object?> BuildServicePayload(string message, string? title, IReadOnlyDictionary<string, object?>? data)
     {
         var payload = new Dictionary<string, object?>(StringComparer.Ordinal)
         {
@@ -32,63 +39,37 @@ internal static class NotificationPayloadBuilder
         }
 
         return payload;
-    }
-
-    public static Dictionary<string, object?> BuildEntityServicePayload(string message, string? title, object? data)
-    {
-        var payload = new Dictionary<string, object?>(StringComparer.Ordinal)
-        {
-            ["message"] = message
-        };
-
-        if (!string.IsNullOrEmpty(title))
-        {
-            payload["title"] = title;
-        }
-
-        // Only attach nested `data` when present so simple Send() works across all HA notify.* entities.
-        if (data is not null)
-        {
-            payload["data"] = data;
-        }
-
-        return payload;
-    }
-
-    public static Dictionary<string, object?>? BuildSimpleData(NotificationOptions? options)
-    {
-        if (options is null)
-        {
-            return null;
-        }
-
-        var data = new Dictionary<string, object?>(StringComparer.Ordinal);
-        ApplyOptions(data, options, resolvedTag: options.Tag);
-
-        return data.Count == 0 ? null : data;
     }
 
     /// <summary>
-    /// Builds the <c>data</c> payload for a tracked (non-actionable) notification: the options plus the resolved tag
-    /// and correlation ID, so dismissal events can be matched to this specific notification.
+    /// Builds the Companion App <c>data</c> payload for a tagged notification without actions.
     /// </summary>
-    public static Dictionary<string, object?> BuildTrackedData(
-        string resolvedTag,
-        string correlationId,
-        NotificationOptions? options)
+    public static Dictionary<string, object?> BuildData(string tag, string correlationId, NotificationOptions? options)
     {
-        var data = new Dictionary<string, object?>(StringComparer.Ordinal);
-        ApplyOptions(data, options, resolvedTag);
+        var data = new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["tag"] = tag
+        };
+
+        ApplyOptions(data, options);
         data[CorrelationIdField] = correlationId;
+        MergeAdditionalData(data, options?.AdditionalData);
         return data;
     }
 
-    public static BuiltActionablePayload<TAction> BuildActionableData<TAction>(
-        string resolvedTag,
+    /// <summary>
+    /// Builds the Companion App <c>data</c> payload for a tagged notification with actions.
+    /// </summary>
+    /// <remarks>
+    /// Button actions get the wire ID <c>nd:{correlationId}:{index}</c>, so they are unique per notification. When there is
+    /// exactly one text input it uses the <c>REPLY</c> action ID, which is the only text input Android supports; with several
+    /// text inputs (iOS only) each gets a unique wire ID.
+    /// </remarks>
+    public static ActionablePayload<TAction> BuildActionableData<TAction>(
+        string tag,
         string correlationId,
         IReadOnlyList<NotificationActionItem<TAction>> actions,
-        NotificationOptions? options,
-        ILogger? logger)
+        NotificationOptions? options)
     {
         ArgumentNullException.ThrowIfNull(actions);
         if (actions.Count == 0)
@@ -96,81 +77,27 @@ internal static class NotificationPayloadBuilder
             throw new ArgumentException("At least one notification action must be provided.", nameof(actions));
         }
 
-        var data = new Dictionary<string, object?>(StringComparer.Ordinal);
-        ApplyOptions(data, options, resolvedTag);
+        var data = new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["tag"] = tag
+        };
+
+        ApplyOptions(data, options);
         data[CorrelationIdField] = correlationId;
 
-        var textInputCount = actions.OfType<NotificationAction<TAction>>().Count(a => a.IsTextInput);
-        var useSingleReplyConvention = textInputCount == 1;
-        if (textInputCount > 1)
-        {
-            logger?.LogWarning(
-                "Notification '{Tag}' defines {Count} TextInput actions. Android Companion App only supports a single REPLY action; multiple text inputs are iOS-only.",
-                resolvedTag,
-                textInputCount);
-        }
-
+        var useReplyConvention = actions.OfType<NotificationAction<TAction>>().Count(a => a.IsTextInput) == 1;
         var actionMap = new Dictionary<string, TAction>(StringComparer.Ordinal);
         var wireActions = new List<Dictionary<string, object?>>(actions.Count);
-        var hasSingleTextInput = false;
-        TAction? singleTextInputKey = default;
 
         for (var i = 0; i < actions.Count; i++)
         {
             switch (actions[i])
             {
-                case NotificationAction<TAction> typedAction:
+                case NotificationAction<TAction> action:
                 {
-                    string wireId;
-                    if (typedAction.IsTextInput && useSingleReplyConvention)
-                    {
-                        wireId = ReplyActionId;
-                        hasSingleTextInput = true;
-                        singleTextInputKey = typedAction.Key;
-                    }
-                    else
-                    {
-                        wireId = $"nd:{correlationId}:{i}";
-                    }
-
-                    actionMap[wireId] = typedAction.Key;
-
-                    var wireAction = new Dictionary<string, object?>(StringComparer.Ordinal)
-                    {
-                        ["action"] = wireId,
-                        ["title"] = typedAction.Title
-                    };
-
-                    if (typedAction.IsTextInput)
-                    {
-                        wireAction["behavior"] = "textInput";
-                        if (!string.IsNullOrEmpty(typedAction.TextInputPlaceholder))
-                        {
-                            wireAction["textInputPlaceholder"] = typedAction.TextInputPlaceholder;
-                        }
-
-                        if (!string.IsNullOrEmpty(typedAction.TextInputButtonTitle))
-                        {
-                            wireAction["textInputButtonTitle"] = typedAction.TextInputButtonTitle;
-                        }
-                    }
-
-                    if (typedAction.Destructive)
-                    {
-                        wireAction["destructive"] = true;
-                    }
-
-                    if (typedAction.AuthenticationRequired)
-                    {
-                        wireAction["authenticationRequired"] = true;
-                    }
-
-                    if (!string.IsNullOrEmpty(typedAction.Icon))
-                    {
-                        wireAction["icon"] = typedAction.Icon;
-                    }
-
-                    wireActions.Add(wireAction);
+                    var wireId = action.IsTextInput && useReplyConvention ? ReplyActionId : $"nd:{correlationId}:{i}";
+                    actionMap[wireId] = action.Key;
+                    wireActions.Add(BuildWireAction(wireId, action));
                     break;
                 }
 
@@ -199,15 +126,10 @@ internal static class NotificationPayloadBuilder
 
         data["actions"] = wireActions;
 
-        // Merge AdditionalData last so callers can override or add platform-specific fields.
+        // Merge AdditionalData last so callers can override or add any platform-specific field.
         MergeAdditionalData(data, options?.AdditionalData);
 
-        return new BuiltActionablePayload<TAction>(
-            resolvedTag,
-            data,
-            actionMap,
-            hasSingleTextInput,
-            singleTextInputKey);
+        return new ActionablePayload<TAction>(data, actionMap);
     }
 
     public static Dictionary<string, object?> BuildClearData(string tag) =>
@@ -216,16 +138,48 @@ internal static class NotificationPayloadBuilder
             ["tag"] = tag
         };
 
-    private static void ApplyOptions(
-        Dictionary<string, object?> data,
-        NotificationOptions? options,
-        string? resolvedTag)
+    private static Dictionary<string, object?> BuildWireAction<TAction>(string wireId, NotificationAction<TAction> action)
     {
-        if (!string.IsNullOrEmpty(resolvedTag))
+        var wireAction = new Dictionary<string, object?>(StringComparer.Ordinal)
         {
-            data["tag"] = resolvedTag;
+            ["action"] = wireId,
+            ["title"] = action.Title
+        };
+
+        if (action.IsTextInput)
+        {
+            wireAction["behavior"] = "textInput";
+            if (!string.IsNullOrEmpty(action.TextInputPlaceholder))
+            {
+                wireAction["textInputPlaceholder"] = action.TextInputPlaceholder;
+            }
+
+            if (!string.IsNullOrEmpty(action.TextInputButtonTitle))
+            {
+                wireAction["textInputButtonTitle"] = action.TextInputButtonTitle;
+            }
         }
 
+        if (action.Destructive)
+        {
+            wireAction["destructive"] = true;
+        }
+
+        if (action.AuthenticationRequired)
+        {
+            wireAction["authenticationRequired"] = true;
+        }
+
+        if (!string.IsNullOrEmpty(action.Icon))
+        {
+            wireAction["icon"] = action.Icon;
+        }
+
+        return wireAction;
+    }
+
+    private static void ApplyOptions(Dictionary<string, object?> data, NotificationOptions? options)
+    {
         if (options is null)
         {
             return;
@@ -239,10 +193,7 @@ internal static class NotificationPayloadBuilder
         if (options.Camera is not null)
         {
             data["entity_id"] = options.Camera.EntityId;
-            if (string.IsNullOrEmpty(options.ImageUrl))
-            {
-                data["image"] = $"/api/camera_proxy/{options.Camera.EntityId}";
-            }
+            data["image"] = $"/api/camera_proxy/{options.Camera.EntityId}";
         }
 
         if (!string.IsNullOrEmpty(options.ImageUrl))
@@ -285,10 +236,7 @@ internal static class NotificationPayloadBuilder
         {
             data["ttl"] = 0;
             data["priority"] = "high";
-            if (!data.ContainsKey("channel"))
-            {
-                data["channel"] = "alarm_stream";
-            }
+            data.TryAdd("channel", "alarm_stream");
 
             data["push"] = new Dictionary<string, object?>(StringComparer.Ordinal)
             {
@@ -301,15 +249,9 @@ internal static class NotificationPayloadBuilder
                 }
             };
         }
-
-        // For non-actionable notifications, merge AdditionalData here.
-        // Actionable notifications re-apply AdditionalData after setting `actions` so callers can still override anything.
-        MergeAdditionalData(data, options.AdditionalData);
     }
 
-    private static void MergeAdditionalData(
-        Dictionary<string, object?> data,
-        IDictionary<string, object?>? additionalData)
+    private static void MergeAdditionalData(Dictionary<string, object?> data, IDictionary<string, object?>? additionalData)
     {
         if (additionalData is null)
         {

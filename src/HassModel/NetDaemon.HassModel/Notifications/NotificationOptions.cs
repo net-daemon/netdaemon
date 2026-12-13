@@ -1,13 +1,12 @@
 namespace NetDaemon.HassModel.Notifications;
 
 /// <summary>
-/// Options controlling presentation, media, delivery urgency, and lifecycle of a Home Assistant notification.
+/// Companion App options controlling presentation, media and delivery urgency of a notification sent to a <see cref="MobileAppTarget"/>.
 /// </summary>
 public sealed record NotificationOptions
 {
     /// <summary>
-    /// Optional correlation tag used to replace or clear the notification.
-    /// For actionable notifications, a unique tag is automatically generated when omitted.
+    /// Optional tag used to replace or clear the notification. A unique tag is generated when omitted.
     /// </summary>
     public string? Tag { get; init; }
 
@@ -68,12 +67,6 @@ public sealed record NotificationOptions
     /// When <c>true</c>, prevents the user from swiping away the notification (Android <c>persistent</c>).
     /// </summary>
     public bool Persistent { get; init; }
-
-    /// <summary>
-    /// When <c>true</c> (the default), automatically sends <c>clear_notification</c> to remaining targets once a response is received
-    /// or to all targets when an <c>AskAsync</c> call times out.
-    /// </summary>
-    public bool AutoClearOnComplete { get; init; } = true;
 
     /// <summary>
     /// Optional dictionary of additional platform-specific fields merged into the notification <c>data</c> payload.

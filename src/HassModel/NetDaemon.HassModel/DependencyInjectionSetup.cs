@@ -1,6 +1,4 @@
 ﻿using Microsoft.Extensions.Hosting;
-using NetDaemon.HassModel.Notifications;
-using NetDaemon.HassModel.Notifications.Internal;
 
 namespace NetDaemon.HassModel;
 
@@ -39,10 +37,6 @@ public static class DependencyInjectionSetup
         services.AddTransient<IHaContext>(s => s.GetRequiredService<AppScopedHaContextProvider>());
         services.AddScoped<TriggerManager>();
         services.AddTransient<ITriggerManager>(s => s.GetRequiredService<TriggerManager>());
-        services.AddTransient<INotificationService>(sp => new NotificationService(
-            sp.GetRequiredService<IHaContext>(),
-            sp.GetService<TimeProvider>(),
-            sp.GetService<ILogger<NotificationService>>()));
         services.AddTransient<IEntityFactory, DefaultEntityFactory>();
     }
 }
