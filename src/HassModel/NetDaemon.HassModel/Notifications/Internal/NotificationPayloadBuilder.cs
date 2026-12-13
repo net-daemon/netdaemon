@@ -68,7 +68,7 @@ internal static class NotificationPayloadBuilder
     public static ActionablePayload<TAction> BuildActionableData<TAction>(
         string tag,
         string correlationId,
-        IReadOnlyList<NotificationActionItem<TAction>> actions,
+        IReadOnlyList<NotificationAction<TAction>> actions,
         NotificationOptions? options)
     {
         ArgumentNullException.ThrowIfNull(actions);
@@ -85,7 +85,7 @@ internal static class NotificationPayloadBuilder
         ApplyOptions(data, options);
         data[CorrelationIdField] = correlationId;
 
-        var useReplyConvention = actions.OfType<NotificationAction<TAction>>().Count(a => a.IsTextInput) == 1;
+        var useReplyConvention = actions.OfType<NotificationTextInputAction<TAction>>().Count() == 1;
         var actionMap = new Dictionary<string, TAction>(StringComparer.Ordinal);
         var wireActions = new List<Dictionary<string, object?>>(actions.Count);
 
@@ -93,28 +93,39 @@ internal static class NotificationPayloadBuilder
         {
             switch (actions[i])
             {
-                case NotificationAction<TAction> action:
+                case NotificationButtonAction<TAction> button:
                 {
-                    var wireId = action.IsTextInput && useReplyConvention ? ReplyActionId : $"nd:{correlationId}:{i}";
-                    actionMap[wireId] = action.Key;
-                    wireActions.Add(BuildWireAction(wireId, action));
+                    var wireId = $"nd:{correlationId}:{i}";
+                    actionMap[wireId] = button.Key;
+                    wireActions.Add(BuildWireAction(wireId, button, button.Destructive, button.AuthenticationRequired));
+                    break;
+                }
+
+                case NotificationTextInputAction<TAction> textInput:
+                {
+                    var wireId = useReplyConvention ? ReplyActionId : $"nd:{correlationId}:{i}";
+                    actionMap[wireId] = textInput.Key;
+
+                    var wireAction = BuildWireAction(wireId, textInput, textInput.Destructive, textInput.AuthenticationRequired);
+                    wireAction["behavior"] = "textInput";
+                    if (!string.IsNullOrEmpty(textInput.TextInputPlaceholder))
+                    {
+                        wireAction["textInputPlaceholder"] = textInput.TextInputPlaceholder;
+                    }
+
+                    if (!string.IsNullOrEmpty(textInput.TextInputButtonTitle))
+                    {
+                        wireAction["textInputButtonTitle"] = textInput.TextInputButtonTitle;
+                    }
+
+                    wireActions.Add(wireAction);
                     break;
                 }
 
                 case NotificationUriAction<TAction> uriAction:
                 {
-                    var wireAction = new Dictionary<string, object?>(StringComparer.Ordinal)
-                    {
-                        ["action"] = UriActionId,
-                        ["title"] = uriAction.Title,
-                        ["uri"] = uriAction.Uri
-                    };
-
-                    if (!string.IsNullOrEmpty(uriAction.Icon))
-                    {
-                        wireAction["icon"] = uriAction.Icon;
-                    }
-
+                    var wireAction = BuildWireAction(UriActionId, uriAction, destructive: false, authenticationRequired: false);
+                    wireAction["uri"] = uriAction.Uri;
                     wireActions.Add(wireAction);
                     break;
                 }
@@ -138,7 +149,11 @@ internal static class NotificationPayloadBuilder
             ["tag"] = tag
         };
 
-    private static Dictionary<string, object?> BuildWireAction<TAction>(string wireId, NotificationAction<TAction> action)
+    private static Dictionary<string, object?> BuildWireAction<TAction>(
+        string wireId,
+        NotificationAction<TAction> action,
+        bool destructive,
+        bool authenticationRequired)
     {
         var wireAction = new Dictionary<string, object?>(StringComparer.Ordinal)
         {
@@ -146,26 +161,12 @@ internal static class NotificationPayloadBuilder
             ["title"] = action.Title
         };
 
-        if (action.IsTextInput)
-        {
-            wireAction["behavior"] = "textInput";
-            if (!string.IsNullOrEmpty(action.TextInputPlaceholder))
-            {
-                wireAction["textInputPlaceholder"] = action.TextInputPlaceholder;
-            }
-
-            if (!string.IsNullOrEmpty(action.TextInputButtonTitle))
-            {
-                wireAction["textInputButtonTitle"] = action.TextInputButtonTitle;
-            }
-        }
-
-        if (action.Destructive)
+        if (destructive)
         {
             wireAction["destructive"] = true;
         }
 
-        if (action.AuthenticationRequired)
+        if (authenticationRequired)
         {
             wireAction["authenticationRequired"] = true;
         }

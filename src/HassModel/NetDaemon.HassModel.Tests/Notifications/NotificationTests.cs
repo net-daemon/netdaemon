@@ -189,7 +189,7 @@ public class NotificationTests
     }
 
     [Fact]
-    public void Update_KeepsTagCorrelationAndOptions_AndNewOptionsApplyToLaterUpdates()
+    public void Replace_KeepsTagCorrelationAndOptions_AndNewOptionsApplyToLaterReplacements()
     {
         var (haMock, _, calls) = CreateFakeHaContext();
         var handle = Phone(haMock).Send(
@@ -201,16 +201,16 @@ public class NotificationTests
         data["channel"].Should().Be("garage");
 
         // Without options the options of the previous send are kept
-        handle.Update("Garage door is still open");
+        handle.Replace("Garage door is still open");
         var (tag1, correlation1, data1) = ExtractTrackedMetadata(calls[1]);
         tag1.Should().Be("garage_door");
         correlation1.Should().Be(correlationId);
         data1["channel"].Should().Be("garage");
         data1["sticky"].Should().Be(true);
 
-        // New options replace them (the tag always stays the handle's tag) and are kept for later updates
-        handle.Update("Garage door closed", options: new NotificationOptions { Tag = "something_else", Channel = "info" });
-        handle.Update("Garage door closed 5 minutes ago");
+        // New options replace them (the tag always stays the handle's tag) and are kept for later replacements
+        handle.Replace("Garage door closed", options: new NotificationOptions { Tag = "something_else", Channel = "info" });
+        handle.Replace("Garage door closed 5 minutes ago");
 
         var (tag2, _, data2) = ExtractTrackedMetadata(calls[2]);
         tag2.Should().Be("garage_door");
@@ -624,8 +624,8 @@ public class NotificationTests
                 calls.Add(new DispatchedCall(domain, service, target, data as Dictionary<string, object?>)));
 
         var options = new NotificationOptions { Tag = "colliding_tag" };
-        NotificationActionItem<AlarmAction>[] actionsA = [NotificationAction.TextInput(AlarmAction.Disarm, "Reply A"), NotificationAction.Button(AlarmAction.KeepArmed, "Keep A")];
-        NotificationActionItem<AlarmAction>[] actionsB = [NotificationAction.TextInput(AlarmAction.Disarm, "Reply B"), NotificationAction.Button(AlarmAction.KeepArmed, "Keep B")];
+        NotificationAction<AlarmAction>[] actionsA = [NotificationAction.TextInput(AlarmAction.Disarm, "Reply A"), NotificationAction.Button(AlarmAction.KeepArmed, "Keep A")];
+        NotificationAction<AlarmAction>[] actionsB = [NotificationAction.TextInput(AlarmAction.Disarm, "Reply B"), NotificationAction.Button(AlarmAction.KeepArmed, "Keep B")];
 
         var appAAsk = Phone(haMockA).AskAsync("App A prompt", actionsA, options: options, autoClear: false);
         var appBAsk = Phone(haMockB).AskAsync("App B prompt", actionsB, options: options, autoClear: false);
@@ -743,7 +743,7 @@ public class NotificationTests
     // ---- SendActionable and handle lifetime -----------------------------------------------------------------
 
     [Fact]
-    public void SendActionable_SupportsMultipleResponsesUpdateAndClear()
+    public void SendActionable_SupportsMultipleResponsesReplaceAndClear()
     {
         var (haMock, events, calls) = CreateFakeHaContext();
 
@@ -763,7 +763,7 @@ public class NotificationTests
         var (_, doneId) = ExtractTagAndAction(calls[0], actionIndex: 1);
 
         events.OnNext(CreateHaEvent("mobile_app_notification_action", new { action = snoozeId, tag }));
-        handle.Update("Still waiting to unload", "Washing machine");
+        handle.Replace("Still waiting to unload", "Washing machine");
         events.OnNext(CreateHaEvent("mobile_app_notification_action", new { action = doneId, tag }));
         handle.Clear();
 
@@ -772,11 +772,11 @@ public class NotificationTests
         received[1].Action.Should().Be(GarageAction.Close);
         completed.Should().BeTrue();
 
-        // The update keeps the actions and the original options
+        // The replacement keeps the actions and the original options
         calls[1].Data!["message"].Should().Be("Still waiting to unload");
-        var updated = NestedData(calls[1]);
-        updated["actions"].Should().BeOfType<List<Dictionary<string, object?>>>().Which.Should().HaveCount(2);
-        updated["sticky"].Should().Be(true);
+        var replaced = NestedData(calls[1]);
+        replaced["actions"].Should().BeOfType<List<Dictionary<string, object?>>>().Which.Should().HaveCount(2);
+        replaced["sticky"].Should().Be(true);
         IsClear(calls[2]).Should().BeTrue();
     }
 
@@ -808,7 +808,7 @@ public class NotificationTests
     {
         var (haMock, _, calls) = CreateFakeHaContext();
 
-        var act = () => Phone(haMock).SendActionable("Washing machine finished", Array.Empty<NotificationActionItem<GarageAction>>());
+        var act = () => Phone(haMock).SendActionable("Washing machine finished", Array.Empty<NotificationAction<GarageAction>>());
 
         act.Should().Throw<ArgumentException>();
         calls.Should().BeEmpty();
@@ -850,7 +850,7 @@ public class NotificationTests
     {
         var (haMock, events, _) = CreateFakeHaContext();
         var target = Phone(haMock);
-        NotificationActionItem<GarageAction>[] actions = [NotificationAction.Button(GarageAction.Close, "Done")];
+        NotificationAction<GarageAction>[] actions = [NotificationAction.Button(GarageAction.Close, "Done")];
 
         var first = target.SendActionable("First", actions);
         var second = target.SendActionable("Second", actions);

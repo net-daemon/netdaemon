@@ -4,7 +4,7 @@ using NetDaemon.HassModel.Notifications.Internal;
 namespace NetDaemon.HassModel.Notifications;
 
 /// <summary>
-/// Handle to a tagged notification sent to one or more <see cref="MobileAppTarget"/>s, used to update it in place,
+/// Handle to a tagged notification sent to one or more <see cref="MobileAppTarget"/>s, used to replace it,
 /// clear it, or observe when the user dismisses it.
 /// </summary>
 /// <remarks>
@@ -65,15 +65,16 @@ public class NotificationHandle
         NotificationEvents.For(Targets[0].HaContext, CorrelationId).TakeUntil(_closed);
 
     /// <summary>
-    /// Updates this notification in place on all its targets.
+    /// Replaces this notification on all its targets by sending a new one with the same <see cref="Tag"/>
+    /// (see "Replacing" in the Companion App notification docs).
     /// </summary>
-    /// <param name="message">The updated notification body text.</param>
-    /// <param name="title">Optional updated notification title.</param>
+    /// <param name="message">The new notification body text.</param>
+    /// <param name="title">Optional new notification title.</param>
     /// <param name="options">
-    /// Optional new options, used for this and later updates. When omitted, the options of the previous send are kept.
+    /// Optional new options, used for this and later replacements. When omitted, the options of the previous send are kept.
     /// The tag is always <see cref="Tag"/>.
     /// </param>
-    public void Update(string message, string? title = null, NotificationOptions? options = null)
+    public void Replace(string message, string? title = null, NotificationOptions? options = null)
     {
         if (options is not null)
         {
@@ -115,17 +116,17 @@ public class NotificationHandle
 }
 
 /// <summary>
-/// Handle to an actionable notification, used to observe or await the user's responses, update it in place, or clear it.
+/// Handle to an actionable notification, used to observe or await the user's responses, replace it, or clear it.
 /// </summary>
 /// <typeparam name="TAction">The strongly-typed action key type.</typeparam>
 public sealed class NotificationHandle<TAction> : NotificationHandle
 {
-    private readonly IReadOnlyList<NotificationActionItem<TAction>> _actions;
+    private readonly IReadOnlyList<NotificationAction<TAction>> _actions;
     private readonly Dictionary<string, TAction> _actionMap;
 
     internal NotificationHandle(
         IReadOnlyList<MobileAppTarget> targets,
-        IReadOnlyList<NotificationActionItem<TAction>> actions,
+        IReadOnlyList<NotificationAction<TAction>> actions,
         NotificationOptions? options)
         : base(targets, options)
     {

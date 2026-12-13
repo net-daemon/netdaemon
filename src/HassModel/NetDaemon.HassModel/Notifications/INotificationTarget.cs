@@ -9,7 +9,7 @@ namespace NetDaemon.HassModel.Notifications;
 /// <remarks>
 /// Use this type to mix different kinds of targets in one list, or to accept any target as a parameter.
 /// Every target supports <c>message</c> and <c>title</c>, which is all <c>notify.send_message</c> accepts.
-/// Tags, actions, updates and clearing need the Home Assistant Companion App and are only available on
+/// Tags, actions, replacing and clearing need the Home Assistant Companion App and are only available on
 /// <see cref="MobileAppTarget"/>, so using them on a target that would reject them does not compile.
 /// </remarks>
 public interface INotificationTarget

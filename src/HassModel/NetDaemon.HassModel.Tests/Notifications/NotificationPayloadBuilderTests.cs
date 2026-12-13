@@ -66,7 +66,7 @@ public class NotificationPayloadBuilderTests
             }
         };
 
-        NotificationActionItem<TestAction>[] actions =
+        NotificationAction<TestAction>[] actions =
         [
             NotificationAction.Button(TestAction.Approve, "Close", destructive: true, authenticationRequired: true, icon: "sfsymbols:lock"),
             NotificationAction.OpenUri("Open camera", "/lovelace/cameras", icon: "sfsymbols:video")
@@ -115,7 +115,7 @@ public class NotificationPayloadBuilderTests
     [Fact]
     public void BuildActionableData_SingleTextInput_UsesReplyConventionForCrossPlatformCompatibility()
     {
-        NotificationActionItem<TestAction>[] actions =
+        NotificationAction<TestAction>[] actions =
         [
             NotificationAction.TextInput(TestAction.Reply, "Disarm", placeholder: "Enter PIN", submitButtonTitle: "Send", authenticationRequired: true),
             NotificationAction.Button(TestAction.Deny, "Keep armed")
@@ -137,7 +137,7 @@ public class NotificationPayloadBuilderTests
     [Fact]
     public void BuildActionableData_MultipleTextInputs_UsesUniqueWireIds()
     {
-        NotificationActionItem<TestAction>[] actions =
+        NotificationAction<TestAction>[] actions =
         [
             NotificationAction.TextInput(TestAction.Reply, "Reply 1"),
             NotificationAction.TextInput(TestAction.SecondReply, "Reply 2")
@@ -162,7 +162,7 @@ public class NotificationPayloadBuilderTests
             ImageUrl = "/local/custom.jpg"
         };
 
-        NotificationActionItem<TestAction>[] actions = [NotificationAction.Button(TestAction.Approve, "OK")];
+        NotificationAction<TestAction>[] actions = [NotificationAction.Button(TestAction.Approve, "OK")];
 
         var built = NotificationPayloadBuilder.BuildActionableData("cam_tag", "corr0003", actions, options);
 

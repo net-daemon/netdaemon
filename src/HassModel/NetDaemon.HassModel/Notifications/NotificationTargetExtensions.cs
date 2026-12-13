@@ -3,7 +3,7 @@ using NetDaemon.HassModel.Notifications.Internal;
 namespace NetDaemon.HassModel.Notifications;
 
 /// <summary>
-/// Sends, updates and clears notifications on one or more notification targets.
+/// Sends, replaces and clears notifications on one or more notification targets.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -58,7 +58,7 @@ public static class NotificationTargetExtensions
     }
 
     /// <summary>
-    /// Sends a tagged notification to a Companion App and returns a handle to update or clear it, or to observe its dismissal.
+    /// Sends a tagged notification to a Companion App and returns a handle to replace or clear it, or to observe its dismissal.
     /// </summary>
     public static NotificationHandle Send(this MobileAppTarget target, string message, string? title = null, NotificationOptions? options = null)
     {
@@ -67,7 +67,7 @@ public static class NotificationTargetExtensions
     }
 
     /// <summary>
-    /// Sends one tagged notification to each Companion App and returns a handle to update or clear it on all of them,
+    /// Sends one tagged notification to each Companion App and returns a handle to replace or clear it on all of them,
     /// or to observe its dismissal.
     /// </summary>
     public static NotificationHandle Send(this IEnumerable<MobileAppTarget> targets, string message, string? title = null, NotificationOptions? options = null)
@@ -83,7 +83,7 @@ public static class NotificationTargetExtensions
     public static NotificationHandle<TAction> SendActionable<TAction>(
         this MobileAppTarget target,
         string message,
-        IReadOnlyList<NotificationActionItem<TAction>> actions,
+        IReadOnlyList<NotificationAction<TAction>> actions,
         string? title = null,
         NotificationOptions? options = null)
     {
@@ -97,7 +97,7 @@ public static class NotificationTargetExtensions
     public static NotificationHandle<TAction> SendActionable<TAction>(
         this IEnumerable<MobileAppTarget> targets,
         string message,
-        IReadOnlyList<NotificationActionItem<TAction>> actions,
+        IReadOnlyList<NotificationAction<TAction>> actions,
         string? title = null,
         NotificationOptions? options = null)
     {
@@ -109,11 +109,11 @@ public static class NotificationTargetExtensions
     /// <summary>
     /// Sends a notification with actions to a Companion App and waits for the response.
     /// </summary>
-    /// <inheritdoc cref="AskAsync{TAction}(IEnumerable{MobileAppTarget}, string, IReadOnlyList{NotificationActionItem{TAction}}, string?, NotificationOptions?, TimeSpan?, bool, TimeProvider?, CancellationToken)"/>
+    /// <inheritdoc cref="AskAsync{TAction}(IEnumerable{MobileAppTarget}, string, IReadOnlyList{NotificationAction{TAction}}, string?, NotificationOptions?, TimeSpan?, bool, TimeProvider?, CancellationToken)"/>
     public static Task<NotificationResponse<TAction>> AskAsync<TAction>(
         this MobileAppTarget target,
         string message,
-        IReadOnlyList<NotificationActionItem<TAction>> actions,
+        IReadOnlyList<NotificationAction<TAction>> actions,
         string? title = null,
         NotificationOptions? options = null,
         TimeSpan? timeout = null,
@@ -143,7 +143,7 @@ public static class NotificationTargetExtensions
     public static async Task<NotificationResponse<TAction>> AskAsync<TAction>(
         this IEnumerable<MobileAppTarget> targets,
         string message,
-        IReadOnlyList<NotificationActionItem<TAction>> actions,
+        IReadOnlyList<NotificationAction<TAction>> actions,
         string? title = null,
         NotificationOptions? options = null,
         TimeSpan? timeout = null,
@@ -205,7 +205,7 @@ public static class NotificationTargetExtensions
     /// Asks a yes/no question on each Companion App and waits for the first answer.
     /// </summary>
     /// <returns><c>true</c> or <c>false</c> for the selected button; <c>null</c> when dismissed, timed out, or the app stopped.</returns>
-    /// <inheritdoc cref="AskAsync{TAction}(IEnumerable{MobileAppTarget}, string, IReadOnlyList{NotificationActionItem{TAction}}, string?, NotificationOptions?, TimeSpan?, bool, TimeProvider?, CancellationToken)"/>
+    /// <inheritdoc cref="AskAsync{TAction}(IEnumerable{MobileAppTarget}, string, IReadOnlyList{NotificationAction{TAction}}, string?, NotificationOptions?, TimeSpan?, bool, TimeProvider?, CancellationToken)"/>
     public static async Task<bool?> AskConfirmationAsync(
         this IEnumerable<MobileAppTarget> targets,
         string message,
@@ -218,7 +218,7 @@ public static class NotificationTargetExtensions
         TimeProvider? timeProvider = null,
         CancellationToken cancellationToken = default)
     {
-        NotificationActionItem<bool>[] actions =
+        NotificationAction<bool>[] actions =
         [
             NotificationAction.Button(true, confirmTitle),
             NotificationAction.Button(false, cancelTitle)

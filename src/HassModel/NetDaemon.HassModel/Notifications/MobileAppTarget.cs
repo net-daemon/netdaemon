@@ -4,7 +4,7 @@ namespace NetDaemon.HassModel.Notifications;
 
 /// <summary>
 /// A Home Assistant Companion App notification service (<c>notify.mobile_app_*</c>). Besides plain messages it supports
-/// <see cref="NotificationOptions"/>, tags, actions, in-place updates and clearing.
+/// <see cref="NotificationOptions"/>, tags, actions, replacing and clearing.
 /// </summary>
 /// <remarks>
 /// A notify group that only forwards to Companion App services also accepts these payloads and can be used as a
