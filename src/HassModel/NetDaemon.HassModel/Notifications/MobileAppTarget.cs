@@ -19,9 +19,6 @@ public sealed record MobileAppTarget(
     string? DisplayName = null) : INotificationTarget
 {
     /// <inheritdoc />
-    public string TargetId => $"notify.{ServiceName}";
-
-    /// <inheritdoc />
     public bool Equals(MobileAppTarget? other) =>
         other is not null &&
         string.Equals(ServiceName, other.ServiceName, StringComparison.OrdinalIgnoreCase);

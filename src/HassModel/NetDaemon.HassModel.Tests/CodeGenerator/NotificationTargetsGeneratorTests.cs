@@ -62,8 +62,9 @@ public class NotificationTargetsGeneratorTests
         generatedCode.Should().Contain("public MobileAppTarget MobileAppTablet => new(_haContext, \"mobile_app_tablet\", \"Tablet\");");
         generatedCode.Should().Contain("public IReadOnlyList<MobileAppTarget> MobileApps => [AnnaPixel, MobileAppTablet, TomasIphone];");
 
-        // NotifyEntity automatically implements INotifyEntityCore
-        generatedCode.Should().Contain("public partial record NotifyEntity : Entity<NotifyEntity, EntityState<NotifyAttributes>, NotifyAttributes>, INotifyEntityCore");
+        // NotifyEntity implements INotifyEntityCore and INotificationTarget
+        generatedCode.Should().Contain("public partial record NotifyEntity : Entity<NotifyEntity, EntityState<NotifyAttributes>, NotifyAttributes>, INotifyEntityCore, INotificationTarget");
+        generatedCode.Should().Contain("void INotificationTarget.DispatchNotification(string message, string? title) => NotificationTargetExtensions.AsNotificationTarget(this).DispatchNotification(message, title);");
 
         // Verify generated code compiles and works seamlessly with a realistic user app
         var appCode = """
@@ -85,6 +86,7 @@ public class NotificationTargetsGeneratorTests
                 {
                     entities.Notify.TomasPhone.Send("Doorbell", "Front door");
                     targets.FamilyPhones.Send("Plain message");
+                    new INotificationTarget[] { entities.Notify.TomasPhone, targets.FamilyPhones, targets.TomasIphone }.Send("Mixed");
                     NotificationHandle handle = targets.TomasIphone.Send("Hello", "Test");
                     handle.Clear();
                     targets.MobileApps.Send("Broadcast", options: new NotificationOptions { Channel = "info" });

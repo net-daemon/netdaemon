@@ -1,6 +1,7 @@
 ﻿using static Microsoft.CodeAnalysis.CSharp.SyntaxFactory;
 using Microsoft.CodeAnalysis.CSharp;
 using NetDaemon.HassModel.CodeGenerator.CodeGeneration;
+using NetDaemon.HassModel.Notifications;
 
 namespace NetDaemon.HassModel.CodeGenerator;
 
@@ -90,6 +91,19 @@ internal static class EntitiesGenerator
             baseClass += $", {coreinterface}";
         }
 
+        // notify entities can be used anywhere an INotificationTarget is accepted (e.g. in a list with other targets)
+        var notificationTargetMembers = "";
+        if (coreinterface == nameof(INotifyEntityCore))
+        {
+            var notificationTarget = SimplifyTypeName(typeof(INotificationTarget));
+            baseClass += $", {notificationTarget}";
+            notificationTargetMembers = $$"""
+
+                void {{notificationTarget}}.DispatchNotification(string message, string? title) =>
+                    {{SimplifyTypeName(typeof(NotificationTargetExtensions))}}.AsNotificationTarget(this).DispatchNotification(message, title);
+                """;
+        }
+
         var (className, variableName) = GetNames<IHaContext>();
         var classDeclaration = $$"""
             record {{domainMetaData.EntityClassName}} : {{baseClass}}
@@ -99,6 +113,7 @@ internal static class EntitiesGenerator
 
                 public {{domainMetaData.EntityClassName}}({{SimplifyTypeName(typeof(IEntityCore))}} entity) : base(entity)
                 {}
+            {{notificationTargetMembers}}
             }
             """;
 
