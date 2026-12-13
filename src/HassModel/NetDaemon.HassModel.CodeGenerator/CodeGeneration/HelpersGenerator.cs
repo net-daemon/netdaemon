@@ -67,6 +67,7 @@ internal static class HelpersGenerator
             EntitiesClassName,
             .. domains.Select(d => d.EntitiesForDomainClassName).Distinct(),
             ServicesClassName,
-            ..orderedServiceDomains.Select(d => GetServicesTypeName(d.Domain)).Distinct()
+            ..orderedServiceDomains.Select(d => GetServicesTypeName(d.Domain)).Distinct(),
+            NotificationTargetsClassName
         ];
 }
