@@ -21,7 +21,7 @@ public enum NotificationOutcome
     TimedOut,
 
     /// <summary>
-    /// The notification wait was cancelled (the handle was cleared or disposed, or the app stopped).
+    /// The wait ended without a response because the handle was cleared or the app stopped.
     /// </summary>
     Cancelled
 }

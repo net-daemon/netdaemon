@@ -75,7 +75,12 @@ internal static class NotificationTargetsGenerator
             var displayLiteral = LiteralExpression(SyntaxKind.StringLiteralExpression, Literal(entry.DisplayName)).ToFullString();
 
             members.Add(
-                PropertyWithExpressionBodyNew(nameof(NotificationTarget), entry.PropertyName, "_haContext", serviceLiteral, displayLiteral)
+                PropertyWithExpressionBodyNew(
+                        entry.IsMobileApp ? nameof(MobileAppTarget) : nameof(NotificationTarget),
+                        entry.PropertyName,
+                        "_haContext",
+                        serviceLiteral,
+                        displayLiteral)
                     .WithSummaryComment($"Home Assistant service: notify.{entry.ServiceName}"));
         }
 
@@ -89,7 +94,7 @@ internal static class NotificationTargetsGenerator
             : $"[{string.Join(", ", mobileAppPropertyNames)}]";
 
         var mobileAppsProperty = ParseMemberDeclaration(
-                $"public IReadOnlyList<{nameof(NotificationTarget)}> MobileApps => {mobileAppsExpression};")!
+                $"public IReadOnlyList<{nameof(MobileAppTarget)}> MobileApps => {mobileAppsExpression};")!
             .WithSummaryComment("All discovered Mobile App notification targets (notify.mobile_app_*).");
 
         members.Add(mobileAppsProperty);

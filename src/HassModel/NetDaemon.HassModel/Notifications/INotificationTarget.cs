@@ -1,9 +1,14 @@
 namespace NetDaemon.HassModel.Notifications;
 
 /// <summary>
-/// Represents any Home Assistant notification target, whether a modern <c>notify.*</c> entity
-/// (invoked via <c>notify.send_message</c>) or a legacy <c>notify.*</c> service (such as <c>notify.mobile_app_*</c>).
+/// Any Home Assistant notification target that can show a plain message: a <c>notify.*</c> entity
+/// (invoked via <c>notify.send_message</c>) or a legacy <c>notify.*</c> service.
 /// </summary>
+/// <remarks>
+/// Every target supports <c>message</c> and <c>title</c>, which is all <c>notify.send_message</c> accepts.
+/// Tags, actions, updates and clearing need the Home Assistant Companion App and are only available on
+/// <see cref="MobileAppTarget"/>, so using them on a target that would reject them does not compile.
+/// </remarks>
 public interface INotificationTarget
 {
     /// <summary>
@@ -12,7 +17,7 @@ public interface INotificationTarget
     IHaContext HaContext { get; }
 
     /// <summary>
-    /// Stable identifier used for target equality and responder correlation (e.g. <c>notify.mobile_app_tomas_iphone</c>).
+    /// Stable identifier of this target (e.g. <c>notify.mobile_app_tomas_iphone</c> or <c>notify.tomas_phone</c>).
     /// </summary>
     string TargetId { get; }
 
@@ -22,10 +27,9 @@ public interface INotificationTarget
     string? DisplayName => null;
 
     /// <summary>
-    /// Dispatches a notification payload to this target in Home Assistant.
+    /// Sends a plain notification to this target in Home Assistant.
     /// </summary>
-    /// <param name="message">The notification body text (or command such as <c>clear_notification</c>).</param>
+    /// <param name="message">The notification body text.</param>
     /// <param name="title">Optional notification title.</param>
-    /// <param name="data">Optional platform-specific notification data payload.</param>
-    void DispatchNotification(string message, string? title, object? data);
+    void DispatchNotification(string message, string? title);
 }

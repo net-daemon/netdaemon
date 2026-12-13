@@ -151,6 +151,9 @@ public static class NotificationAction
     /// <summary>
     /// Creates an inline text-input action (<c>REPLY</c> / <c>behavior: textInput</c>).
     /// </summary>
+    /// <remarks>
+    /// Android supports only one text input per notification; use more than one only for iOS devices.
+    /// </remarks>
     /// <typeparam name="TAction">The strongly-typed key type.</typeparam>
     /// <param name="key">The key returned together with <see cref="NotificationResponse{TAction}.ReplyText"/>.</param>
     /// <param name="title">The button label shown to the user.</param>
