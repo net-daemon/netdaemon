@@ -26,86 +26,77 @@ internal static class NotificationTargetsGenerator
         NotificationTargetsClassName
     };
 
+    private readonly record struct TargetEntry(string PropertyName, string ServiceName, string DisplayName, bool IsMobileApp);
+
     public static MemberDeclarationSyntax Generate(IReadOnlyCollection<HassServiceDomain> serviceDomains)
     {
-        var notifyServices = serviceDomains
-            .Where(d => string.Equals(d.Domain, "notify", StringComparison.OrdinalIgnoreCase))
-            .SelectMany(d => d.Services)
-            .Where(s => !string.IsNullOrWhiteSpace(s.Service) && !ExcludedNotifyServices.Contains(s.Service))
-            .DistinctBy(s => s.Service, StringComparer.OrdinalIgnoreCase)
-            .OrderBy(s => s.Service, StringComparer.OrdinalIgnoreCase)
-            .ToArray();
+        var serviceNames = GetNotifyServiceNames(serviceDomains);
 
-        // Reserve non-mobile-app names first so mobile_app_<name> does not collide with an existing notify.<name> group.
+        // The spreads are evaluated in order, so non-mobile-app services claim their names first and
+        // mobile_app_<name> does not collide with an existing notify.<name> group.
         var usedNames = new HashSet<string>(ReservedMemberNames, StringComparer.Ordinal);
-        var entries = new List<(string PropertyName, string ServiceName, string DisplayName, bool IsMobileApp)>(notifyServices.Length);
+        TargetEntry[] entries =
+        [
+            .. serviceNames.Where(s => !IsMobileAppService(s)).Select(s => CreateServiceEntry(s, usedNames)),
+            .. serviceNames.Where(IsMobileAppService).Select(s => CreateMobileAppEntry(s, usedNames))
+        ];
 
-        var nonMobileApps = notifyServices.Where(s => !IsMobileAppService(s.Service)).ToArray();
-        var mobileApps = notifyServices.Where(s => IsMobileAppService(s.Service)).ToArray();
-
-        foreach (var service in nonMobileApps)
-        {
-            var propertyName = AllocateUniqueName(service.Service.ToValidCSharpPascalCase(), usedNames);
-            var displayName = FormatDisplayName(service.Service);
-            entries.Add((propertyName, service.Service, displayName, false));
-        }
-
-        foreach (var service in mobileApps)
-        {
-            var stripped = service.Service[MobileAppPrefix.Length..];
-            var preferredName = string.IsNullOrWhiteSpace(stripped)
-                ? service.Service.ToValidCSharpPascalCase()
-                : stripped.ToValidCSharpPascalCase();
-
-            var candidateName = usedNames.Contains(preferredName)
-                ? service.Service.ToValidCSharpPascalCase()
-                : preferredName;
-
-            var propertyName = AllocateUniqueName(candidateName, usedNames);
-            var displayName = FormatDisplayName(string.IsNullOrWhiteSpace(stripped) ? service.Service : stripped);
-            entries.Add((propertyName, service.Service, displayName, true));
-        }
-
-        entries.Sort((a, b) => string.Compare(a.PropertyName, b.PropertyName, StringComparison.Ordinal));
-
-        var members = new List<MemberDeclarationSyntax>(entries.Count + 1);
-        foreach (var entry in entries)
-        {
-            var serviceLiteral = LiteralExpression(SyntaxKind.StringLiteralExpression, Literal(entry.ServiceName)).ToFullString();
-            var displayLiteral = LiteralExpression(SyntaxKind.StringLiteralExpression, Literal(entry.DisplayName)).ToFullString();
-
-            members.Add(
-                PropertyWithExpressionBodyNew(
-                        entry.IsMobileApp ? nameof(MobileAppTarget) : nameof(NotificationTarget),
-                        entry.PropertyName,
-                        "_haContext",
-                        serviceLiteral,
-                        displayLiteral)
-                    .WithSummaryComment($"Home Assistant service: notify.{entry.ServiceName}"));
-        }
-
-        var mobileAppPropertyNames = entries
-            .Where(e => e.IsMobileApp)
-            .Select(e => e.PropertyName)
-            .ToArray();
-
-        var mobileAppsExpression = mobileAppPropertyNames.Length == 0
-            ? "[]"
-            : $"[{string.Join(", ", mobileAppPropertyNames)}]";
-
-        var mobileAppsProperty = ParseMemberDeclaration(
-                $"public IReadOnlyList<{nameof(MobileAppTarget)}> MobileApps => {mobileAppsExpression};")!
-            .WithSummaryComment("All discovered Mobile App notification targets (notify.mobile_app_*).");
-
-        members.Add(mobileAppsProperty);
+        var sortedEntries = entries.OrderBy(e => e.PropertyName, StringComparer.Ordinal).ToArray();
 
         return ClassWithInjectedHaContext(NotificationTargetsClassName)
             .WithModifiers(TokenList(
                 Token(SyntaxKind.PublicKeyword),
                 Token(SyntaxKind.SealedKeyword),
                 Token(SyntaxKind.PartialKeyword)))
-            .AddMembers(members.ToArray());
+            .AddMembers([.. sortedEntries.Select(GenerateTargetProperty), GenerateMobileAppsProperty(sortedEntries)]);
     }
+
+    private static string[] GetNotifyServiceNames(IEnumerable<HassServiceDomain> serviceDomains) =>
+        serviceDomains
+            .Where(d => string.Equals(d.Domain, "notify", StringComparison.OrdinalIgnoreCase))
+            .SelectMany(d => d.Services)
+            .Select(s => s.Service)
+            .Where(s => !string.IsNullOrWhiteSpace(s) && !ExcludedNotifyServices.Contains(s))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Order(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+    // notify.family_phones becomes FamilyPhones
+    private static TargetEntry CreateServiceEntry(string serviceName, HashSet<string> usedNames) =>
+        new(AllocateUniqueName(serviceName.ToValidCSharpPascalCase(), usedNames), serviceName, FormatDisplayName(serviceName), IsMobileApp: false);
+
+    // notify.mobile_app_tomas_iphone becomes TomasIphone, or MobileAppTomasIphone when TomasIphone is already taken
+    private static TargetEntry CreateMobileAppEntry(string serviceName, HashSet<string> usedNames)
+    {
+        var deviceName = serviceName[MobileAppPrefix.Length..];
+        var shortName = string.IsNullOrWhiteSpace(deviceName) ? serviceName : deviceName;
+
+        var preferredName = shortName.ToValidCSharpPascalCase();
+        var candidateName = usedNames.Contains(preferredName) ? serviceName.ToValidCSharpPascalCase() : preferredName;
+
+        return new(AllocateUniqueName(candidateName, usedNames), serviceName, FormatDisplayName(shortName), IsMobileApp: true);
+    }
+
+    private static MemberDeclarationSyntax GenerateTargetProperty(TargetEntry entry) =>
+        PropertyWithExpressionBodyNew(
+                entry.IsMobileApp ? nameof(MobileAppTarget) : nameof(NotificationTarget),
+                entry.PropertyName,
+                "_haContext",
+                StringLiteral(entry.ServiceName),
+                StringLiteral(entry.DisplayName))
+            .WithSummaryComment($"Home Assistant service: notify.{entry.ServiceName}");
+
+    private static MemberDeclarationSyntax GenerateMobileAppsProperty(IEnumerable<TargetEntry> entries)
+    {
+        var propertyNames = entries.Where(e => e.IsMobileApp).Select(e => e.PropertyName);
+
+        return ParseMemberDeclaration(
+                $"public IReadOnlyList<{nameof(MobileAppTarget)}> MobileApps => [{string.Join(", ", propertyNames)}];")!
+            .WithSummaryComment("All discovered Mobile App notification targets (notify.mobile_app_*).");
+    }
+
+    private static string StringLiteral(string value) =>
+        LiteralExpression(SyntaxKind.StringLiteralExpression, Literal(value)).ToFullString();
 
     private static bool IsMobileAppService(string serviceName) =>
         serviceName.StartsWith(MobileAppPrefix, StringComparison.OrdinalIgnoreCase);
