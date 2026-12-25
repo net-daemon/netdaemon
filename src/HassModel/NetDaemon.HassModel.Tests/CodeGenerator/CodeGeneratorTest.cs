@@ -111,6 +111,36 @@ public class CodeGeneratorTest
         CodeGenTestHelper.AssertCodeCompiles(generatedCode.ToString(), appCode);
     }
 
+    [Theory]
+    [InlineData("Beacon\0 81B2", "Beacon 81B2")]
+    [InlineData("Beacon\u0001\u001F 81B2", "Beacon 81B2")]
+    [InlineData("Beacon\t\U0001F4F6 <81B2>", "Beacon\t\U0001F4F6 &lt;81B2&gt;")]
+    public void TestControlCharactersInComments_AreRemoved(string haText, string expectedComment)
+    {
+        var entityStates = new HassState[]
+        {
+            new() { EntityId = "device_tracker.beacon", AttributesJson = new { friendly_name = haText }.AsJsonElement() },
+        };
+
+        var services = new HassServiceDomain[]
+        {
+            new()
+            {
+                Domain = "notify",
+                Services =
+                [
+                    new() { Service = "send", Description = haText, Fields = [new() { Field = "message", Description = haText }] }
+                ]
+            }
+        };
+
+        var generatedCode = CodeGenTestHelper.GenerateCompilationUnit(_settings, entityStates, services).ToString();
+
+        generatedCode.Should().Contain($"///<summary>{expectedComment}</summary>");
+        generatedCode.Should().Contain($"///<param name=\"message\">{expectedComment}</param>");
+        generatedCode.Where(c => char.IsControl(c) && c is not ('\r' or '\n' or '\t')).Should().BeEmpty();
+    }
+
     [Fact]
     public void TestNumericSensorEntityGeneration()
     {
