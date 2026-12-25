@@ -75,7 +75,7 @@ internal static class SyntaxFactoryHelper
         (T)member.WithBaseList(BaseList(SingletonSeparatedList<BaseTypeSyntax>(SimpleBaseType(IdentifierName(baseTypeName)))));
 
     public  static T WithSummaryComment<T>(this T node, string? summary) where T : SyntaxNode =>
-        string.IsNullOrWhiteSpace(summary) ? node : node.WithLeadingTrivia(Comment($"///<summary>{SecurityElement.Escape(summary.ReplaceLineEndings(" "))}</summary>"));
+        string.IsNullOrWhiteSpace(summary) ? node : node.WithLeadingTrivia(Comment($"///<summary>{EscapeCommentText(summary)}</summary>"));
 
     public static T AppendParameterComments<T>(this T node, ServiceArguments arguments) where T : SyntaxNode 
         => node.WithLeadingTrivia(node.GetLeadingTrivia().Concat(arguments.Arguments.Select(a => ParameterComment(a.ParameterName, a.Comment))));
@@ -85,7 +85,14 @@ internal static class SyntaxFactoryHelper
         => node.AppendTrivia(ParameterComment(name, description));
 
     public static SyntaxTrivia ParameterComment(string? paramName, string? comment)
-        => Comment($"///<param name=\"{SecurityElement.Escape(paramName?.ReplaceLineEndings(" "))}\">{SecurityElement.Escape(comment?.ReplaceLineEndings(" "))}</param>");
+        => Comment($"///<param name=\"{EscapeCommentText(paramName)}\">{EscapeCommentText(comment)}</param>");
+
+    /// <summary>
+    /// Makes text from Home Assistant safe to use in a single line XML comment. Control characters (like U+0000) are
+    /// not allowed in XML and can make editors treat the generated file as binary, so they are removed.
+    /// </summary>
+    private static string? EscapeCommentText(string? text)
+        => text is null ? null : SecurityElement.Escape(string.Concat(text.ReplaceLineEndings(" ").Where(c => c == '\t' || !char.IsControl(c))));
 
     public static T AppendTrivia<T>(this T node, SyntaxTrivia? trivia)
         where T : SyntaxNode =>
