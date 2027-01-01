@@ -76,7 +76,6 @@ public class NotificationPayloadBuilderTests
 
         built.Data[NotificationPayloadBuilder.CorrelationIdField].Should().Be("abc12345");
         built.ActionMap.Should().ContainKey("nd:abc12345:0").WhoseValue.Should().Be(TestAction.Approve);
-        built.ActionMap.Should().NotContainKey("REPLY");
 
         built.Data["tag"].Should().Be("garage_open");
         built.Data["group"].Should().Be("security");
@@ -113,7 +112,7 @@ public class NotificationPayloadBuilderTests
     }
 
     [Fact]
-    public void BuildActionableData_SingleTextInput_UsesReplyConventionForCrossPlatformCompatibility()
+    public void BuildActionableData_SingleTextInput_UsesUniqueWireIdWithTextInputBehavior()
     {
         NotificationAction<TestAction>[] actions =
         [
@@ -123,11 +122,11 @@ public class NotificationPayloadBuilderTests
 
         var built = NotificationPayloadBuilder.BuildActionableData("alarm_tag", "corr0001", actions, options: null);
 
-        built.ActionMap["REPLY"].Should().Be(TestAction.Reply);
+        built.ActionMap["nd:corr0001:0"].Should().Be(TestAction.Reply);
         built.ActionMap["nd:corr0001:1"].Should().Be(TestAction.Deny);
 
         var wireActions = built.Data["actions"].Should().BeOfType<List<Dictionary<string, object?>>>().Subject;
-        wireActions[0]["action"].Should().Be("REPLY");
+        wireActions[0]["action"].Should().Be("nd:corr0001:0");
         wireActions[0]["behavior"].Should().Be("textInput");
         wireActions[0]["textInputPlaceholder"].Should().Be("Enter PIN");
         wireActions[0]["textInputButtonTitle"].Should().Be("Send");
@@ -145,7 +144,6 @@ public class NotificationPayloadBuilderTests
 
         var built = NotificationPayloadBuilder.BuildActionableData("multi_reply", "corr0002", actions, options: null);
 
-        built.ActionMap.Should().NotContainKey("REPLY");
         built.ActionMap.Should().ContainKey("nd:corr0002:0").WhoseValue.Should().Be(TestAction.Reply);
         built.ActionMap.Should().ContainKey("nd:corr0002:1").WhoseValue.Should().Be(TestAction.SecondReply);
     }

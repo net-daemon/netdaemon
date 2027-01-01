@@ -13,7 +13,6 @@ internal sealed record ActionablePayload<TAction>(
 internal static class NotificationPayloadBuilder
 {
     public const string ClearNotificationMessage = "clear_notification";
-    public const string ReplyActionId = "REPLY";
     public const string UriActionId = "URI";
     public const string CorrelationIdField = "nd_correlation_id";
 
@@ -61,9 +60,9 @@ internal static class NotificationPayloadBuilder
     /// Builds the Companion App <c>data</c> payload for a tagged notification with actions.
     /// </summary>
     /// <remarks>
-    /// Button actions get the wire ID <c>nd:{correlationId}:{index}</c>, so they are unique per notification. When there is
-    /// exactly one text input it uses the <c>REPLY</c> action ID, which is the only text input Android supports; with several
-    /// text inputs (iOS only) each gets a unique wire ID.
+    /// Button and text input actions get the wire ID <c>nd:{correlationId}:{index}</c>, which is unique per notification.
+    /// The shared <c>REPLY</c> action ID is not used for text inputs: iOS does not return the tag or correlation ID in its
+    /// events, so a <c>REPLY</c> cannot be matched to the notification it belongs to.
     /// </remarks>
     public static ActionablePayload<TAction> BuildActionableData<TAction>(
         string tag,
@@ -85,7 +84,6 @@ internal static class NotificationPayloadBuilder
         ApplyOptions(data, options);
         data[CorrelationIdField] = correlationId;
 
-        var useReplyConvention = actions.OfType<NotificationTextInputAction<TAction>>().Count() == 1;
         var actionMap = new Dictionary<string, TAction>(StringComparer.Ordinal);
         var wireActions = new List<Dictionary<string, object?>>(actions.Count);
 
@@ -103,7 +101,7 @@ internal static class NotificationPayloadBuilder
 
                 case NotificationTextInputAction<TAction> textInput:
                 {
-                    var wireId = useReplyConvention ? ReplyActionId : $"nd:{correlationId}:{i}";
+                    var wireId = $"nd:{correlationId}:{i}";
                     actionMap[wireId] = textInput.Key;
 
                     var wireAction = BuildWireAction(wireId, textInput, textInput.Destructive, textInput.AuthenticationRequired);

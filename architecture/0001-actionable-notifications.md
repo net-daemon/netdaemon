@@ -213,7 +213,7 @@ public sealed class DoorbellApp(Entities entities, NotificationTargets targets)
 }
 ```
 
-#### Example C: Single-device inline text reply (`REPLY` / `textInput`)
+#### Example C: Single-device inline text reply (`textInput`)
 
 ```csharp
 public enum AlarmPromptAction
@@ -499,7 +499,7 @@ public sealed record NotificationButtonAction<TAction> : NotificationAction<TAct
     public bool AuthenticationRequired { get; init; }
 }
 
-public sealed record NotificationTextInputAction<TAction> : NotificationAction<TAction>   // behavior: textInput / REPLY
+public sealed record NotificationTextInputAction<TAction> : NotificationAction<TAction>   // behavior: textInput
 {
     public required TAction Key { get; init; }
     public string? TextInputPlaceholder { get; init; }
@@ -552,11 +552,10 @@ sequenceDiagram
    - A plain `Send` to any other target never adds a tag or any `data`.
    - Sending a new notification with a `tag` that an older handle uses replaces it on the device but does not complete the older handle (see Decision 7). Avoid reusing an explicit tag while an older `AskAsync` with that tag is still waiting: when it times out, its auto-clear would remove the newer notification. Cancel it first, or use a different tag.
 2. **Action ID Encoding**:
-   - Standard button actions are encoded as `nd:{correlationId}:{index}` on the wire, preventing collisions across apps and removing string-length/character restrictions on user action keys.
+   - Button and text input actions are encoded as `nd:{correlationId}:{index}` on the wire, preventing collisions across apps and removing string-length/character restrictions on user action keys.
    - **Text Input actions**:
-     - On Android, inline reply requires `action: "REPLY"`. On iOS, `behavior: "textInput"` works with both `"REPLY"` and custom IDs.
-     - When a notification contains a single `TextInput` action, the serializer emits `action: "REPLY"` **and** `behavior: "textInput"` (along with `textInputPlaceholder` and `textInputButtonTitle`). When `mobile_app_notification_action` arrives with `action == "REPLY"`, the handle with that exact `tag` (and matching `nd_correlation_id`) maps it back to the user's typed `TAction` key + `reply_text`.
-     - With more than one `TextInput` action (iOS only), the serializer falls back to unique `nd:{correlationId}:{index}` IDs with `behavior: "textInput"`. `NotificationAction.TextInput` documents that Android supports only one.
+     - The serializer emits the unique action ID with `behavior: "textInput"` (along with `textInputPlaceholder` and `textInputButtonTitle`). iOS supports this, and so does Android since [home-assistant/android#4763](https://github.com/home-assistant/android/pull/4763) (October 2024).
+     - The shared `action: "REPLY"` ID is not used. iOS events contain only `action`, `reply_text` and `action_data`, not the `tag` or `nd_correlation_id`, so a `REPLY` could not be matched to its notification.
    - **URI actions**:
      - Serialized with `action: "URI"` and `uri: action.Uri`, which works on both Android and iOS.
 3. **Camera & Media Attachments**:

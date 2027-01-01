@@ -351,7 +351,7 @@ public class NotificationTests
     }
 
     [Fact]
-    public async Task AskAsync_TextInputReply_CorrelatesByTagAndReturnsReplyText()
+    public async Task AskAsync_TextInputReplyWithoutTag_ReturnsReplyText()
     {
         var (haMock, events, calls) = CreateFakeHaContext();
 
@@ -366,11 +366,11 @@ public class NotificationTests
 
         var (tag, replyWireId) = ExtractTagAndAction(calls[0], actionIndex: 0);
         tag.Should().Be("alarm_prompt");
-        replyWireId.Should().Be("REPLY");
 
-        events.OnNext(CreateHaEvent("mobile_app_notification_action", new { action = "REPLY", tag = "alarm_prompt", reply_text = "1234" }));
+        // The iOS Companion App only returns the action and the text: no tag, correlation ID or device_id
+        events.OnNext(CreateHaEvent("mobile_app_notification_action", new { action = replyWireId, reply_text = "1234" }));
 
-        var response = await askTask;
+        var response = await askTask.WaitAsync(TimeSpan.FromSeconds(5));
 
         response.Outcome.Should().Be(NotificationOutcome.ActionSelected);
         response.Action.Should().Be(AlarmAction.Disarm);
@@ -552,14 +552,14 @@ public class NotificationTests
         var firstAsk = target.AskAsync("First PIN prompt", [NotificationAction.TextInput(AlarmAction.Disarm, "Disarm")], options: options, autoClear: false);
         var secondAsk = target.AskAsync("Second PIN prompt", [NotificationAction.TextInput(AlarmAction.Disarm, "Disarm")], options: options, autoClear: false);
 
-        var (_, _, firstCorrelationId) = ExtractNotificationMetadata(calls[0]);
-        var (_, _, secondCorrelationId) = ExtractNotificationMetadata(calls[1]);
+        var (_, firstReplyId, firstCorrelationId) = ExtractNotificationMetadata(calls[0]);
+        var (_, secondReplyId, secondCorrelationId) = ExtractNotificationMetadata(calls[1]);
         firstCorrelationId.Should().NotBe(secondCorrelationId);
 
-        // Delayed REPLY from the first notification arrives after replacement -> only the first ask receives it
+        // Delayed reply from the first notification arrives after replacement -> only the first ask receives it
         events.OnNext(CreateHaEvent("mobile_app_notification_action", new
         {
-            action = "REPLY",
+            action = firstReplyId,
             tag = "shared_pin_tag",
             nd_correlation_id = firstCorrelationId,
             reply_text = "stale-pin"
@@ -570,7 +570,7 @@ public class NotificationTests
 
         events.OnNext(CreateHaEvent("mobile_app_notification_action", new
         {
-            action = "REPLY",
+            action = secondReplyId,
             tag = "shared_pin_tag",
             nd_correlation_id = secondCorrelationId,
             reply_text = "fresh-pin"
@@ -631,12 +631,12 @@ public class NotificationTests
         var appBAsk = Phone(haMockB).AskAsync("App B prompt", actionsB, options: options, autoClear: false);
 
         var (_, appAButtonId, appACorrelationId) = ExtractNotificationMetadata(calls[0], actionIndex: 1);
-        var (_, _, appBCorrelationId) = ExtractNotificationMetadata(calls[1], actionIndex: 1);
+        var (_, appBReplyId, appBCorrelationId) = ExtractNotificationMetadata(calls[1]);
         appACorrelationId.Should().NotBe(appBCorrelationId);
 
         events.OnNext(CreateHaEvent("mobile_app_notification_action", new
         {
-            action = "REPLY",
+            action = appBReplyId,
             tag = "colliding_tag",
             nd_correlation_id = appBCorrelationId,
             reply_text = "for-app-b"

@@ -24,7 +24,7 @@ internal static class NotificationEvents
     /// <see cref="IHaContext.Events"/> per subscriber, and completes when that stream completes (app stop).
     /// </summary>
     /// <remarks>
-    /// Events without a correlation ID are passed on; callers match them by tag or by the unique wire action ID.
+    /// Events without a correlation ID are passed on; callers match actions by the unique wire action ID and dismissals by tag.
     /// </remarks>
     public static IObservable<NotificationEvent> For(IHaContext haContext, string correlationId) =>
         Observable.Defer(() => haContext.Events)

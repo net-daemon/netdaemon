@@ -227,15 +227,9 @@ public sealed class NotificationHandle<TAction> : NotificationHandle
                 : null;
         }
 
+        // Wire IDs embed our correlation ID (nd:{correlationId}:{index}), so the action ID alone identifies this
+        // notification. It has to: iOS does not return the tag or correlation ID.
         if (string.IsNullOrEmpty(e.ActionId) || !_actionMap.TryGetValue(e.ActionId, out var action))
-        {
-            return null;
-        }
-
-        // "REPLY" is shared by all single-text-input notifications, so it must also match our tag.
-        // Other wire IDs embed our correlation ID (nd:{correlationId}:{index}) and are unique.
-        if (string.Equals(e.ActionId, NotificationPayloadBuilder.ReplyActionId, StringComparison.Ordinal) &&
-            !string.Equals(e.Tag, Tag, StringComparison.Ordinal))
         {
             return null;
         }

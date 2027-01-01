@@ -103,12 +103,11 @@ public class NotificationIntegrationTests(HomeAssistantLifetime homeAssistantLif
             {
                 var serviceData = e.DataElement!.Value.GetProperty("service_data");
                 var wireActionId = serviceData.GetProperty("data").GetProperty("actions")[0].GetProperty("action").GetString()!;
-                wireActionId.Should().Be("REPLY");
 
+                // Like the iOS Companion App, which does not return the tag
                 haContext.SendEvent("mobile_app_notification_action", new
                 {
                     action = wireActionId,
-                    tag,
                     reply_text = "9876"
                 });
             });

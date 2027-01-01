@@ -57,9 +57,9 @@ public sealed record NotificationButtonAction<TAction> : NotificationAction<TAct
 }
 
 /// <summary>
-/// An action that prompts the user for inline text input (<c>behavior: textInput</c>, or the <c>REPLY</c> action on
-/// Android). Selecting it returns <see cref="Key"/> in <see cref="NotificationResponse{TAction}.Action"/> and the entered
-/// text in <see cref="NotificationResponse{TAction}.ReplyText"/>.
+/// An action that prompts the user for inline text input (<c>behavior: textInput</c>). Selecting it returns
+/// <see cref="Key"/> in <see cref="NotificationResponse{TAction}.Action"/> and the entered text in
+/// <see cref="NotificationResponse{TAction}.ReplyText"/>.
 /// </summary>
 /// <typeparam name="TAction">The strongly-typed key type returned when this action is selected.</typeparam>
 public sealed record NotificationTextInputAction<TAction> : NotificationAction<TAction>
@@ -161,10 +161,10 @@ public static class NotificationAction
     }
 
     /// <summary>
-    /// Creates an inline text-input action (<c>REPLY</c> / <c>behavior: textInput</c>).
+    /// Creates an inline text-input action (<c>behavior: textInput</c>).
     /// </summary>
     /// <remarks>
-    /// Android supports only one text input per notification; use more than one only for iOS devices.
+    /// Android devices need a Companion App version that supports <c>behavior: textInput</c> (added in October 2024).
     /// </remarks>
     /// <typeparam name="TAction">The strongly-typed key type.</typeparam>
     /// <param name="key">The key returned together with <see cref="NotificationResponse{TAction}.ReplyText"/>.</param>
