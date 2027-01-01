@@ -21,9 +21,10 @@ internal static class Generator
         var entityFactory = EntityFactoryGenerator.Generate(entityDomains);
         var entityClasses = EntitiesGenerator.Generate(entityDomains);
         var serviceClasses = ServicesGenerator.Generate(orderedServiceDomains);
+        var notificationTargets = NotificationTargetsGenerator.Generate(orderedServiceDomains);
         var extensionMethodClasses = ExtensionMethodsGenerator.Generate(orderedServiceDomains, entityDomains);
 
-        return [..helpers, entityFactory, ..entityClasses, ..serviceClasses, ..extensionMethodClasses];
+        return [..helpers, entityFactory, ..entityClasses, ..serviceClasses, notificationTargets, ..extensionMethodClasses];
     }
 
     public static CompilationUnitSyntax BuildCompilationUnit(string namespaceName, params MemberDeclarationSyntax[] generatedTypes)

@@ -1,6 +1,7 @@
 ﻿using System.Diagnostics.CodeAnalysis;
 using System.Text.Json.Serialization;
 using NetDaemon.HassModel.Entities.Core;
+using NetDaemon.HassModel.Notifications;
 
 namespace NetDaemon.HassModel.CodeGenerator.Helpers;
 
@@ -9,6 +10,7 @@ internal static class NamingHelper
 {
     public const string EntitiesClassName =  "Entities";
     public const string ServicesClassName =  "Services";
+    public const string NotificationTargetsClassName = "NotificationTargets";
 
     public static string GetEntitiesForDomainClassName(string prefix)
     {
@@ -72,6 +74,7 @@ internal static class NamingHelper
         typeof(JsonPropertyNameAttribute).Namespace!,
         typeof(IHaContext).Namespace!,
         typeof(Entity).Namespace!,
+        typeof(NotificationTarget).Namespace!,
         // Have to suppress warning because of obsolete LightAttributesBase. Suppress message attribute did not work.
 #pragma warning disable CS0618 // Type or member is obsolete
         typeof(LightAttributesBase).Namespace!

@@ -57,6 +57,9 @@ public interface ILockEntityCore: IEntityCore {}
 /// <summary> Core interface for media_player entities </summary>
 public interface IMediaPlayerEntityCore: IEntityCore {}
 
+/// <summary> Core interface for notify entities </summary>
+public interface INotifyEntityCore: IEntityCore {}
+
 /// <summary> Core interface for number entities </summary>
 public interface INumberEntityCore: IEntityCore {}
 
