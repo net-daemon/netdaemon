@@ -539,11 +539,11 @@ sequenceDiagram
     Ext->>HA: notify.mobile_app_anna_pixel (same data)
     HA-->>PhoneA: Push notification
     HA-->>PhoneB: Push notification
-    PhoneA-->>HA: Tap "Close now"
+    PhoneB-->>HA: Tap "Close now"
     HA-->>Handle: Event: mobile_app_notification_action (action, tag, device_id)
     Handle->>Handle: Filter on correlationId, map wire ID -> GarageDoorAction.Close
-    Ext->>HA: notify.mobile_app_anna_pixel ("clear_notification", tag)
-    Ext-->>App: NotificationResponse(ActionSelected, Close, RespondedTarget=TomasIphone)
+    Ext->>HA: notify.mobile_app_tomas_iphone ("clear_notification", tag)
+    Ext-->>App: NotificationResponse(ActionSelected, Close, RespondedTarget=AnnaPixel)
 ```
 
 #### Wire-Format Details & iOS/Android Compatibility
@@ -569,7 +569,8 @@ sequenceDiagram
 5. **Escape Hatch (`AdditionalData`)**:
    - `NotificationOptions.AdditionalData` (`IDictionary<string, object?>?`) is merged last into the `data` dictionary so users are never blocked by newly added Companion App fields (e.g., `car_ui`, `vibrationPattern`, `ledColor`, `apns_headers`).
 6. **Responder Target Resolution**:
-   - `mobile_app_notification_action` includes `device_id` (and `tag`). With a single target, that target is the responder. With several, the device is looked up through any entity registered on it (`IHaContext.GetAllEntities()`), and its name is matched to the `notify.mobile_app_<slug of device name>` service the Companion App registered. This populates `RespondedTarget` and avoids redundantly clearing the device that already tapped the button (unless `Sticky == true`).
+   - With a single target, that target is the responder. With several, the `device_id` in the event is used. This is the Android app's own ID, which the `mobile_app` integration registers as a device identifier (`("mobile_app", device_id)`), not the device registry ID. The device with that identifier is looked up through any entity registered on it (`IHaContext.GetAllEntities()`), and its name is matched to the `notify.mobile_app_<slug of device name>` service the Companion App registered. This populates `RespondedTarget` and avoids redundantly clearing the device that already tapped the button (unless `Sticky == true`).
+   - iOS events have no `device_id`. With several targets, `RespondedTarget` is `null` when an iOS device responds, and auto-clear also sends `clear_notification` to that device.
 
 ### 6. App Lifecycle & Zero Overhead
 

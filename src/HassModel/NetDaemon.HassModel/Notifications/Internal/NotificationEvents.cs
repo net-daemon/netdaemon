@@ -18,6 +18,7 @@ internal static class NotificationEvents
 {
     private const string ActionEventType = "mobile_app_notification_action";
     private const string ClearedEventType = "mobile_app_notification_cleared";
+    private const string MobileAppDomain = "mobile_app";
 
     /// <summary>
     /// Notification events that belong to the notification with the given correlation ID. Subscribes to
@@ -36,8 +37,10 @@ internal static class NotificationEvents
     /// Resolves which of the targets a responding device (<c>device_id</c> from the event) corresponds to.
     /// </summary>
     /// <remarks>
-    /// The Companion App registers its notify service as <c>notify.mobile_app_&lt;slug of the device name&gt;</c>. The
-    /// device is looked up through any entity registered on it, which is only needed when there is more than one target.
+    /// The <c>device_id</c> is the app's own ID, which the <c>mobile_app</c> integration registers as an identifier of the
+    /// device; it is not the registry ID of the device. Only Android sends it, so with several targets an iOS responder
+    /// cannot be resolved. The device is looked up through any entity registered on it, and its name is matched to the
+    /// notify service of the Companion App: <c>notify.mobile_app_&lt;slug of the device name&gt;</c>.
     /// </remarks>
     public static MobileAppTarget? ResolveResponder(IReadOnlyList<MobileAppTarget> targets, string? deviceId)
     {
@@ -53,7 +56,7 @@ internal static class NotificationEvents
 
         var device = targets[0].HaContext.GetAllEntities()?
             .Select(e => e.Registration?.Device)
-            .FirstOrDefault(d => string.Equals(d?.Id, deviceId, StringComparison.Ordinal));
+            .FirstOrDefault(d => d?.Identifiers?.Contains((MobileAppDomain, deviceId)) == true);
 
         if (device is null)
         {

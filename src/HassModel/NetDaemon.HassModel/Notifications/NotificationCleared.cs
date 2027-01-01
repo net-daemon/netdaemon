@@ -16,7 +16,8 @@ public sealed record NotificationCleared
     public MobileAppTarget? RespondedTarget { get; init; }
 
     /// <summary>
-    /// The Home Assistant device ID reported in the notification event, if present.
+    /// The Companion App's own device ID from the notification event, if present (Android only). This is not the
+    /// Home Assistant device registry ID.
     /// </summary>
     public string? DeviceId { get; init; }
 

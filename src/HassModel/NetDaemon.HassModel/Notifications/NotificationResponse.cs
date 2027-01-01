@@ -27,12 +27,14 @@ public sealed record NotificationResponse<TAction>
     public string Tag { get; init; } = string.Empty;
 
     /// <summary>
-    /// The target that responded, when it could be resolved from the event metadata.
+    /// The target that responded, when it could be resolved. With several targets this is <c>null</c> when an iOS device
+    /// responds, because its events do not identify the device.
     /// </summary>
     public MobileAppTarget? RespondedTarget { get; init; }
 
     /// <summary>
-    /// The Home Assistant device ID reported in the notification event, if present.
+    /// The Companion App's own device ID from the notification event, if present (Android only). This is not the
+    /// Home Assistant device registry ID.
     /// </summary>
     public string? DeviceId { get; init; }
 

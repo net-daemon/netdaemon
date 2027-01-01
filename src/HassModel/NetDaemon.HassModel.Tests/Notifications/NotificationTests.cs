@@ -467,14 +467,20 @@ public class NotificationTests
     }
 
     [Fact]
-    public async Task AskAsync_MultiTarget_ResolvesResponderByDeviceName_AndClearsOnlyTheOtherDevice()
+    public async Task AskAsync_MultiTarget_ResolvesResponderByMobileAppIdentifier_AndClearsOnlyTheOtherDevice()
     {
         var (haMock, events, calls) = CreateFakeHaContext();
         var tomas = Phone(haMock, "mobile_app_tomas_iphone");
         var anna = Phone(haMock, "mobile_app_anna_pixel");
 
-        // The Companion App device is only reachable through one of its entities
-        var annaDevice = new Device(Mock.Of<IHaRegistryNavigator>()) { Id = "device_anna", Name = "Anna Pixel" };
+        // The Companion App device is only reachable through one of its entities. Android reports its own device ID, which
+        // the mobile_app integration registers as a device identifier; it is not the registry ID of the device.
+        var annaDevice = new Device(Mock.Of<IHaRegistryNavigator>())
+        {
+            Id = "registry_id_anna",
+            Name = "Anna Pixel",
+            Identifiers = [("mobile_app", "android_id_anna")]
+        };
         haMock.Setup(h => h.GetAllEntities()).Returns([new Entity(haMock.Object, "sensor.anna_pixel_battery")]);
         haMock.Setup(h => h.GetEntityRegistration("sensor.anna_pixel_battery"))
             .Returns(new EntityRegistration { Device = annaDevice });
@@ -483,7 +489,7 @@ public class NotificationTests
 
         calls.Select(c => c.Service).Should().Equal("mobile_app_tomas_iphone", "mobile_app_anna_pixel");
         var (tag, closeWireId) = ExtractTagAndAction(calls[0]);
-        events.OnNext(CreateHaEvent("mobile_app_notification_action", new { action = closeWireId, tag, device_id = "device_anna" }));
+        events.OnNext(CreateHaEvent("mobile_app_notification_action", new { action = closeWireId, tag, device_id = "android_id_anna" }));
 
         var response = await askTask;
 
