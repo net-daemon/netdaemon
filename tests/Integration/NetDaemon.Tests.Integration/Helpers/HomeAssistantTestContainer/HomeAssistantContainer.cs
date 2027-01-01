@@ -96,7 +96,7 @@ public class HomeAssistantContainer : DockerContainer
 
     private async Task AddMqttIntegration(MqttBrokerSettings mqttBrokerSettings)
     {
-        var submitFlow = await SubmitMqttIntegration(mqttBrokerSettings, includeProtocol: true, includeOtherSettings: true);
+        var submitFlow = await SubmitMqttIntegration(mqttBrokerSettings);
         var flowType = submitFlow.GetProperty("type").GetString();
         if (flowType != "create_entry")
         {
@@ -104,10 +104,7 @@ public class HomeAssistantContainer : DockerContainer
         }
     }
 
-    private async Task<JsonElement> SubmitMqttIntegration(
-        MqttBrokerSettings mqttBrokerSettings,
-        bool includeProtocol,
-        bool includeOtherSettings)
+    private async Task<JsonElement> SubmitMqttIntegration(MqttBrokerSettings mqttBrokerSettings)
     {
         var result = await Client.PostAsync("/api/config/config_entries/flow", JsonContent.Create(new
         {
@@ -116,9 +113,25 @@ public class HomeAssistantContainer : DockerContainer
         }));
 
         await EnsureSuccessStatusCode(result, "starting MQTT config flow");
-        var startFlow = await result.Content.ReadFromJsonAsync<JsonElement>();
-        var flowId = startFlow.GetProperty("flow_id").GetString()
+        var flowStep = await result.Content.ReadFromJsonAsync<JsonElement>();
+        var flowId = flowStep.GetProperty("flow_id").GetString()
                      ?? throw new InvalidOperationException("Home Assistant did not return an MQTT config flow id.");
+
+        // Home Assistant 2027.1 and later first ask how to connect to the broker, earlier versions go straight to the broker form.
+        if (flowStep.GetProperty("type").GetString() == "menu")
+        {
+            var menuResult = await Client.PostAsync($"/api/config/config_entries/flow/{flowId}", JsonContent.Create(new
+            {
+                next_step_id = "broker"
+            }));
+            await EnsureSuccessStatusCode(menuResult, "selecting the MQTT broker connection");
+            flowStep = await menuResult.Content.ReadFromJsonAsync<JsonElement>();
+        }
+
+        // The fields in the broker form differ between Home Assistant versions, and unknown fields are rejected.
+        var formFields = flowStep.GetProperty("data_schema").EnumerateArray()
+            .Select(field => field.GetProperty("name").GetString())
+            .ToHashSet();
 
         var brokerSettings = new Dictionary<string, object>
         {
@@ -126,12 +139,12 @@ public class HomeAssistantContainer : DockerContainer
             ["port"] = mqttBrokerSettings.Port
         };
 
-        if (includeProtocol)
+        if (formFields.Contains("protocol"))
         {
             brokerSettings["protocol"] = "3.1.1";
         }
 
-        if (includeOtherSettings)
+        if (formFields.Contains("other_settings"))
         {
             brokerSettings["other_settings"] = new Dictionary<string, object>
             {
@@ -142,25 +155,8 @@ public class HomeAssistantContainer : DockerContainer
         }
 
         var submitResult = await Client.PostAsync($"/api/config/config_entries/flow/{flowId}", JsonContent.Create(brokerSettings));
-
-        if (submitResult.IsSuccessStatusCode)
-        {
-            return await submitResult.Content.ReadFromJsonAsync<JsonElement>();
-        }
-
-        var content = await submitResult.Content.ReadAsStringAsync();
-        if (includeOtherSettings
-            && content.Contains("extra keys not allowed @ data['other_settings']", StringComparison.Ordinal))
-        {
-            return await SubmitMqttIntegration(mqttBrokerSettings, includeProtocol, includeOtherSettings: false);
-        }
-
-        if (includeProtocol && content.Contains("data['protocol']", StringComparison.Ordinal))
-        {
-            return await SubmitMqttIntegration(mqttBrokerSettings, includeProtocol: false, includeOtherSettings);
-        }
-
-        throw new HttpRequestException($"Home Assistant returned {(int)submitResult.StatusCode} ({submitResult.StatusCode}) while submitting MQTT config flow: {content}");
+        await EnsureSuccessStatusCode(submitResult, "submitting MQTT config flow");
+        return await submitResult.Content.ReadFromJsonAsync<JsonElement>();
     }
 
     private static async Task EnsureSuccessStatusCode(HttpResponseMessage response, string operation)
