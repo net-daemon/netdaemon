@@ -35,7 +35,7 @@
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="11.0.1" />
     <PackageReference Include="NuGet.Frameworks" Version="8.0.1" ExcludeAssets="runtime" PrivateAssets="all" />
     <PackageReference Include="NuGet.Protocol" Version="8.0.1" />
-    <PackageReference Include="Roslynator.Analyzers" Version="5.1.0">
+    <PackageReference Include="Roslynator.Analyzers" Version="5.1.1">
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
       <PrivateAssets>all</PrivateAssets>
     </PackageReference>
